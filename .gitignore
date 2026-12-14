@@ -224,5 +224,6 @@ __marimo__/
 
 # agentic-coding-gh-qwen service
 runs/
+workspaces/
 *.db
 config.yaml

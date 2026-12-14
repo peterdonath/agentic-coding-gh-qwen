@@ -130,17 +130,37 @@ the epic's own pipeline labels (idempotently re-cleared by the worker on the
 
 ### Configuration
 
-YAML config file:
+YAML config file. **Multiple repositories** are watched via a
+`repositories:` list; each entry needs `repo` plus one workspace mode:
 
 | Key | Meaning |
 |---|---|
-| `repo` | target repository (`owner/name`) |
+| `repositories[].repo` | target repository (`owner/name`) |
+| `repositories[].workspace` | existing checkout path on the VM, **or** |
+| `repositories[].clone` | `true` → the service clones into `clone_root/<owner>__<repo>` |
+| `repositories[].url` | optional clone URL (default `https://github.com/<repo>.git`) |
+| `repositories[].deploy_command` | command the deployer stage runs for this repo |
+| `clone_root` | directory for service-managed clones (default `workspaces`) |
 | `poll_interval_seconds` | poll frequency (default 60) |
 | `max_retries` | retries per stage before escalation (`N`) |
 | `max_review_rounds` | dev⇄review loop cap (`X`) |
-| `deploy_command` | command the deployer stage runs |
-| `workspace` | path to the repository checkout on the VM |
+| `agent_timeout_seconds` | kill a stage run exceeding this |
 | `agents` | per-stage model / reasoning-effort overrides (below) |
+
+The legacy single-repo form (top-level `repo`/`workspace`/`deploy_command`)
+is still accepted.
+
+**Workspace handling**: for cloned repos the service best-effort syncs
+(fetch + fast-forward the default branch) before each agent run; it never
+resets, so unpushed work from an interrupted run survives. For
+`workspace:` checkouts the same sync applies — point it at a dedicated
+checkout the agents may modify.
+
+**Scheduling**: each sweep iterates repositories in config order; within a
+repository, issues are processed FIFO by issue number. A failing repo
+(workspace missing, API error) is logged and skipped without blocking the
+others. Local state is keyed by `(repo, issue)` since issue numbers collide
+across repositories.
 
 ### Per-agent model configuration
 
@@ -220,8 +240,11 @@ service/                orchestration service
   stages.py             label/stage definitions (single source of truth)
   github.py             thin REST client (auth, rate-limit backoff)
   state.py              sqlite: run history, retries, review rounds, stale claims
-  config.py             YAML config loading + validation
+  config.py             YAML config loading + validation (multi-repo)
+  workspace.py          clone management + best-effort workspace sync
   bootstrap_labels.py   idempotent creation of the agent:* labels
+scripts/
+  create_labels.sh      standalone label bootstrap for any target repo
 config.example.yaml     copy to config.yaml; token via GH_TOKEN env
 pyproject.toml          Python >=3.11; httpx, PyYAML
 ```

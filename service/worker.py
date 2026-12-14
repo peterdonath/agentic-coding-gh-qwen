@@ -13,9 +13,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import stages
-from .config import Config
+from .config import Config, RepoConfig
 from .github import GitHub
 from .state import IssueState, State
+from .workspace import sync_workspace
 
 log = logging.getLogger(__name__)
 
@@ -25,24 +26,28 @@ OUTCOME_RE = re.compile(r"AGENT_OUTCOME:\s*(\{.*\})")
 
 
 class Worker:
-    def __init__(self, cfg: Config, gh: GitHub, state: State):
+    def __init__(self, cfg: Config, gh: GitHub, state: State, repo: RepoConfig, workspace_dir: Path):
         self.cfg = cfg
         self.gh = gh
         self.state = state
-        Path(cfg.runs_dir).mkdir(parents=True, exist_ok=True)
+        self.repo = repo
+        self.workspace_dir = workspace_dir
+        self.runs_dir = Path(cfg.runs_dir) / repo.slug
+        self.runs_dir.mkdir(parents=True, exist_ok=True)
 
     # -- entry point ---------------------------------------------------
 
     def process(self, issue: int, stage: str) -> None:
-        if self.state.has_running_run(issue):
-            log.warning("issue #%s already has a running run; skipping", issue)
+        if self.state.has_running_run(self.repo.repo, issue):
+            log.warning("%s#%s already has a running run; skipping", self.repo.repo, issue)
             return
         if not self._claim(issue, stage):
             return
 
-        st = self.state.issue_state(issue)
-        run_id = self.state.start_run(issue, stage)
-        log.info("issue #%s: running stage %s (run %s)", issue, stage, run_id)
+        sync_workspace(self.workspace_dir)
+        st = self.state.issue_state(self.repo.repo, issue)
+        run_id = self.state.start_run(self.repo.repo, issue, stage)
+        log.info("%s#%s: running stage %s (run %s)", self.repo.repo, issue, stage, run_id)
 
         outcome, log_path, timed_out = self._run_agent(issue, stage, st)
 
@@ -97,8 +102,8 @@ class Worker:
             )
 
         ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        log_path = Path(self.cfg.runs_dir) / f"issue-{issue}-{stage}-{ts}.log"
-        log.info("issue #%s: launching: %s", issue, " ".join(cmd[:3]) + " ...")
+        log_path = self.runs_dir / f"issue-{issue}-{stage}-{ts}.log"
+        log.info("%s#%s: launching: %s", self.repo.repo, issue, " ".join(cmd[:3]) + " ...")
 
         output, timed_out = self._spawn(cmd, log_path)
         return self._parse_outcome(output), log_path, timed_out
@@ -107,7 +112,7 @@ class Worker:
         skill = stages.SKILL_FOR_STAGE[stage]
         extra = ""
         if stage == "deploy":
-            extra = f"\nThe configured deploy command to run is:\n{self.cfg.deploy_command}\n"
+            extra = f"\nThe configured deploy command to run is:\n{self.repo.deploy_command}\n"
         elif stage == "reviewer":
             extra = (
                 f"\nReview round: {st.review_round + 1} of {self.cfg.max_review_rounds}.\n"
@@ -150,7 +155,7 @@ class Worker:
         with log_path.open("w") as fh:
             proc = subprocess.Popen(
                 cmd,
-                cwd=self.cfg.workspace,
+                cwd=str(self.workspace_dir),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,

@@ -1,14 +1,21 @@
-"""Durable service state in sqlite: run history and per-issue counters."""
+"""Durable service state in sqlite: run history and per-issue counters.
+
+Keyed by (repo, issue) — issue numbers are only unique within a repository.
+"""
 
 from __future__ import annotations
 
+import logging
 import sqlite3
 import time
 from dataclasses import dataclass
 
+log = logging.getLogger(__name__)
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
+    repo TEXT NOT NULL,
     issue INTEGER NOT NULL,
     stage TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'running',
@@ -18,20 +25,21 @@ CREATE TABLE IF NOT EXISTS runs (
     finished_at REAL
 );
 CREATE TABLE IF NOT EXISTS issue_state (
-    issue INTEGER PRIMARY KEY,
+    repo TEXT NOT NULL,
+    issue INTEGER NOT NULL,
     review_round INTEGER NOT NULL DEFAULT 0,
     retries INTEGER NOT NULL DEFAULT 0,
     stale_claims INTEGER NOT NULL DEFAULT 0,
     pr_number INTEGER,
-    updated_at REAL
+    updated_at REAL,
+    PRIMARY KEY (repo, issue)
 );
 """
-
-TERMINAL_RUN_STATUSES = ("done", "failed", "killed")
 
 
 @dataclass
 class IssueState:
+    repo: str
     issue: int
     review_round: int = 0
     retries: int = 0
@@ -43,21 +51,35 @@ class State:
     def __init__(self, path: str):
         self.db = sqlite3.connect(path)
         self.db.row_factory = sqlite3.Row
+        self._migrate()
         self.db.executescript(SCHEMA)
         self.db.commit()
+
+    def _migrate(self) -> None:
+        """Drop pre-multi-repo tables (they lack the repo column)."""
+        row = self.db.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='issue_state'"
+        ).fetchone()
+        if row is None:
+            return
+        cols = {r[1] for r in self.db.execute("PRAGMA table_info(issue_state)")}
+        if "repo" not in cols:
+            log.warning("state.db predates multi-repo support; recreating tables")
+            self.db.executescript("DROP TABLE IF EXISTS issue_state; DROP TABLE IF EXISTS runs;")
 
     def close(self) -> None:
         self.db.close()
 
     # -- per-issue counters ------------------------------------------
 
-    def issue_state(self, issue: int) -> IssueState:
+    def issue_state(self, repo: str, issue: int) -> IssueState:
         row = self.db.execute(
-            "SELECT * FROM issue_state WHERE issue = ?", (issue,)
+            "SELECT * FROM issue_state WHERE repo = ? AND issue = ?", (repo, issue)
         ).fetchone()
         if row is None:
-            return IssueState(issue=issue)
+            return IssueState(repo=repo, issue=issue)
         return IssueState(
+            repo=row["repo"],
             issue=row["issue"],
             review_round=row["review_round"],
             retries=row["retries"],
@@ -67,24 +89,24 @@ class State:
 
     def save_issue_state(self, st: IssueState) -> None:
         self.db.execute(
-            """INSERT INTO issue_state (issue, review_round, retries, stale_claims, pr_number, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?)
-               ON CONFLICT(issue) DO UPDATE SET
+            """INSERT INTO issue_state (repo, issue, review_round, retries, stale_claims, pr_number, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(repo, issue) DO UPDATE SET
                  review_round = excluded.review_round,
                  retries = excluded.retries,
                  stale_claims = excluded.stale_claims,
                  pr_number = excluded.pr_number,
                  updated_at = excluded.updated_at""",
-            (st.issue, st.review_round, st.retries, st.stale_claims, st.pr_number, time.time()),
+            (st.repo, st.issue, st.review_round, st.retries, st.stale_claims, st.pr_number, time.time()),
         )
         self.db.commit()
 
     # -- runs ----------------------------------------------------------
 
-    def start_run(self, issue: int, stage: str) -> int:
+    def start_run(self, repo: str, issue: int, stage: str) -> int:
         cur = self.db.execute(
-            "INSERT INTO runs (issue, stage, started_at) VALUES (?, ?, ?)",
-            (issue, stage, time.time()),
+            "INSERT INTO runs (repo, issue, stage, started_at) VALUES (?, ?, ?, ?)",
+            (repo, issue, stage, time.time()),
         )
         self.db.commit()
         return cur.lastrowid
@@ -98,9 +120,10 @@ class State:
         )
         self.db.commit()
 
-    def has_running_run(self, issue: int) -> bool:
+    def has_running_run(self, repo: str, issue: int) -> bool:
         row = self.db.execute(
-            "SELECT 1 FROM runs WHERE issue = ? AND status = 'running' LIMIT 1", (issue,)
+            "SELECT 1 FROM runs WHERE repo = ? AND issue = ? AND status = 'running' LIMIT 1",
+            (repo, issue),
         ).fetchone()
         return row is not None
 

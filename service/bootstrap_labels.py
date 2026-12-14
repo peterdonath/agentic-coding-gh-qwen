@@ -1,4 +1,4 @@
-"""Create the agent:* labels in the target repo if missing (idempotent).
+"""Create the agent:* labels in every configured repo if missing (idempotent).
 
 Usage: python -m service.bootstrap_labels --config config.yaml
 """
@@ -7,9 +7,9 @@ from __future__ import annotations
 
 import argparse
 
+from . import stages
 from .config import load
 from .github import GitHub
-from . import stages
 
 # color, description
 LABEL_SPECS = {
@@ -28,37 +28,42 @@ LABEL_SPECS = {
 }
 
 
+def bootstrap_repo(gh: GitHub) -> None:
+    existing = {
+        label["name"]
+        for label in gh.client.get(gh._repo_url("/labels"), params={"per_page": 100}).json()
+    }
+    referenced = (
+        set(stages.TRIGGER_TO_STAGE)
+        | set(stages.IN_PROGRESS.values())
+        | set(stages.NEEDS_INFO.values())
+        | {stages.HUMAN_REVIEW}
+    )
+    for name in sorted(referenced):
+        if name in existing:
+            print(f"exists:  {name}")
+            continue
+        color, description = LABEL_SPECS.get(name, ("bfd4f2", "Agent pipeline label"))
+        gh.client.post(
+            gh._repo_url("/labels"),
+            json={"name": name, "color": color, "description": description},
+        )
+        print(f"created: {name}")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Bootstrap agent:* labels")
     parser.add_argument("--config", default="config.yaml")
     args = parser.parse_args()
 
     cfg = load(args.config)
-    gh = GitHub(cfg.token, cfg.repo)
-    try:
-        existing = {label["name"] for label in gh.client.get(
-            gh._repo_url("/labels"), params={"per_page": 100}
-        ).json()}
-
-        # Include every label the state machine references, even if not in specs.
-        referenced = (
-            set(stages.TRIGGER_TO_STAGE)
-            | set(stages.IN_PROGRESS.values())
-            | set(stages.NEEDS_INFO.values())
-            | {stages.HUMAN_REVIEW}
-        )
-        for name in sorted(referenced):
-            if name in existing:
-                print(f"exists:  {name}")
-                continue
-            color, description = LABEL_SPECS.get(name, ("bfd4f2", "Agent pipeline label"))
-            gh.client.post(
-                gh._repo_url("/labels"),
-                json={"name": name, "color": color, "description": description},
-            )
-            print(f"created: {name}")
-    finally:
-        gh.close()
+    for repo_cfg in cfg.repositories:
+        print(f"== {repo_cfg.repo}")
+        gh = GitHub(cfg.token, repo_cfg.repo)
+        try:
+            bootstrap_repo(gh)
+        finally:
+            gh.close()
     return 0
 
 

@@ -9,11 +9,12 @@ import sys
 import time
 
 from . import stages
-from .config import Config, load
+from .config import Config, RepoConfig, load
 from .github import GitHub
 from .poller import sweep
 from .state import State
 from .worker import Worker
+from .workspace import ensure_workspace
 
 log = logging.getLogger("service")
 
@@ -29,21 +30,18 @@ def _handle_signal(signum, _frame) -> None:
     log.info("received signal %s; shutting down after current run", signum)
 
 
-def reconcile(gh: GitHub, state: State) -> None:
+def reconcile(gh: GitHub, state: State, repo_cfg: RepoConfig) -> None:
     """Recover issues left in *_in_progress by a previous crash."""
-    killed = state.kill_orphaned_runs()
-    if killed:
-        log.info("marked %s orphaned run(s) as killed", killed)
-
     for stage, in_progress in stages.IN_PROGRESS.items():
         for issue in gh.list_issues_by_label(in_progress):
             if "pull_request" in issue:
                 continue
             number = issue["number"]
-            st = state.issue_state(number)
+            st = state.issue_state(repo_cfg.repo, number)
             st.stale_claims += 1
             if st.stale_claims > MAX_STALE_CLAIMS:
-                log.error("issue #%s: stale claim %s times; escalating", number, st.stale_claims)
+                log.error("%s#%s: stale claim %s times; escalating",
+                          repo_cfg.repo, number, st.stale_claims)
                 state.save_issue_state(st)
                 gh.post_comment(
                     number,
@@ -54,11 +52,35 @@ def reconcile(gh: GitHub, state: State) -> None:
                 gh.remove_label(number, in_progress)
                 gh.add_label(number, stages.HUMAN_REVIEW)
                 continue
-            log.warning("issue #%s: stale %s claim; re-queuing (%s/%s)",
-                        number, stage, st.stale_claims, MAX_STALE_CLAIMS)
+            log.warning("%s#%s: stale %s claim; re-queuing (%s/%s)",
+                        repo_cfg.repo, number, stage, st.stale_claims, MAX_STALE_CLAIMS)
             gh.remove_label(number, in_progress)
             gh.add_label(number, stages.STAGE_TO_TRIGGER[stage])
             state.save_issue_state(st)
+
+
+def process_repo(repo_cfg: RepoConfig, gh: GitHub, state: State, cfg: Config) -> None:
+    """One sweep + work pass for a single repository. Never raises."""
+    try:
+        workspace = ensure_workspace(repo_cfg, cfg.clone_root)
+    except RuntimeError as exc:
+        log.error("repo %s: workspace unavailable: %s", repo_cfg.repo, exc)
+        return
+
+    try:
+        queue = sweep(gh)
+    except RuntimeError as exc:
+        log.error("repo %s: sweep failed: %s", repo_cfg.repo, exc)
+        return
+
+    for issue, stage in queue:
+        if shutdown:
+            return
+        worker = Worker(cfg, gh, state, repo_cfg, workspace)
+        try:
+            worker.process(issue, stage)
+        except RuntimeError as exc:
+            log.error("%s#%s: stage %s errored: %s", repo_cfg.repo, issue, stage, exc)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -78,28 +100,28 @@ def main(argv: list[str] | None = None) -> int:
         print(f"config error: {exc}", file=sys.stderr)
         return 2
 
-    gh = GitHub(cfg.token, cfg.repo)
     state = State(cfg.state_db)
-    worker = Worker(cfg, gh, state)
+    killed = state.kill_orphaned_runs()
+    if killed:
+        log.info("marked %s orphaned run(s) as killed", killed)
+
+    clients = {rc.repo: GitHub(cfg.token, rc.repo) for rc in cfg.repositories}
 
     signal.signal(signal.SIGINT, _handle_signal)
     signal.signal(signal.SIGTERM, _handle_signal)
 
     try:
-        reconcile(gh, state)
-        while not shutdown:
+        for rc in cfg.repositories:
             try:
-                queue = sweep(gh)
+                reconcile(clients[rc.repo], state, rc)
             except RuntimeError as exc:
-                log.error("sweep failed: %s", exc)
-                queue = []
-            for issue, stage in queue:
+                log.error("repo %s: reconcile failed: %s", rc.repo, exc)
+
+        while not shutdown:
+            for rc in cfg.repositories:
                 if shutdown:
                     break
-                try:
-                    worker.process(issue, stage)
-                except RuntimeError as exc:
-                    log.error("issue #%s: stage %s errored: %s", issue, stage, exc)
+                process_repo(rc, clients[rc.repo], state, cfg)
             if args.once:
                 break
             # Sleep in short increments so signals are honored promptly.
@@ -107,7 +129,8 @@ def main(argv: list[str] | None = None) -> int:
             while not shutdown and time.monotonic() < deadline:
                 time.sleep(1)
     finally:
-        gh.close()
+        for gh in clients.values():
+            gh.close()
         state.close()
         log.info("shutdown complete")
     return 0
