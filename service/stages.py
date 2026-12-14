@@ -43,7 +43,9 @@ SKILL_FOR_STAGE = {
 }
 
 # Outcome kinds an agent may report via the AGENT_OUTCOME marker.
-OUTCOME_KINDS = ("done", "needs_info", "failed", "approved", "changes_requested")
+# 'split' is the PO's epic-split outcome: the epic leaves the pipeline and
+# stays open until all its story issues are closed.
+OUTCOME_KINDS = ("done", "needs_info", "failed", "approved", "changes_requested", "split")
 
 # Labels the poller treats as "something is happening / waiting on a human".
 BUSY_LABELS = frozenset(IN_PROGRESS.values()) | {HUMAN_REVIEW}

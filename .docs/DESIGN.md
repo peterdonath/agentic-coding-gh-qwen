@@ -52,6 +52,11 @@ comment and waiting for the user to answer and restore the trigger label.
   `*_in_progress` label. If the swap fails (label already gone — a human
   intervened), the issue is skipped.
 - **PO done** → `agent:architect`. **Architect done** → `agent:developer`.
+- **PO split (epic)**: the PO decomposes the epic into story issues (created
+  via `gh issue create`, linked as native sub-issues, no `agent:*` labels —
+  the user triages stories into the pipeline), then removes the epic's
+  pipeline labels. The epic itself never travels the pipeline; it stays open
+  until all its stories are closed, then a human closes it.
 - **Developer done** → PR opened, `agent:reviewer`.
 - **Reviewer approved** → service squash-merges (`gh pr merge --squash
   --delete-branch`), closes the issue, adds `agent:deploy`.
@@ -97,9 +102,13 @@ AGENT_OUTCOME: {"outcome": "done"|"needs_info"|"failed", "detail": "..."}
 ```
 
 (the reviewer stage uses `approved` / `changes_requested` and may include
-`"pr": <number>`). The worker parses the last marker from the run output; a
-missing or unparseable marker is treated as `failed`. The prompt template that
-imposes this contract lives in the worker, so skills stay label-agnostic.
+`"pr": <number>`; the PO stage may use `split` with `"issues": [...]` when it
+decomposes an epic into story issues). The worker parses the last marker from
+the run output; a missing or unparseable marker is treated as `failed`. The
+prompt template that imposes this contract lives in the worker, so skills
+stay label-agnostic — with one exception: after an epic split the PO removes
+the epic's own pipeline labels (idempotently re-cleared by the worker on the
+`split` outcome).
 
 ### Durability
 
