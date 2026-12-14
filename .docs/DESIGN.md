@@ -92,10 +92,16 @@ comment and waiting for the user to answer and restore the trigger label.
   resolved from the `agents:` config section (see Configuration); CLI flags /
   settings for model selection are translated from that config at invocation
   time.
-- Agent output is streamed: the worker reads the subprocess pipe line by
-  line and writes it to a per-run log file (`runs/<issue>-<stage>-<ts>.log`)
-  as well as the service log. This is a prerequisite for the dashboard
-  (see Roadmap) and costs nothing to add up front.
+- Agent output is streamed: qwen runs with `-o stream-json` (live JSONL
+  events) and the worker writes every line to a per-run log file
+  (`runs/<repo-slug>/issue-<n>-<stage>-<ts>.log`). This is a prerequisite
+  for the dashboard (see Roadmap) and the source of run metrics (below).
+- **Run metrics**: after each run the service parses the final `result`
+  event and posts a metrics comment to the issue — model used, configured
+  reasoning effort, input/output/cached/reasoning token counts, tool-call
+  counts, turns, and wall/API time (`service/metrics.py`). Agents cannot
+  observe their own token usage, so the service reports it; posting is
+  best-effort and never breaks the pipeline.
 
 ### Outcome contract
 

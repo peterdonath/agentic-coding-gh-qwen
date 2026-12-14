@@ -15,6 +15,7 @@ from pathlib import Path
 from . import stages
 from .config import Config, RepoConfig
 from .github import GitHub
+from .metrics import parse_run_output, render_metrics_comment
 from .state import IssueState, State
 from .workspace import sync_workspace
 
@@ -55,7 +56,7 @@ class Worker:
         run_id = self.state.start_run(self.repo.repo, issue, stage)
         log.info("%s#%s: running stage %s (run %s)", self.repo.repo, issue, stage, run_id)
 
-        outcome, log_path, timed_out = self._run_agent(issue, stage, st)
+        outcome, run_metrics, log_path, timed_out = self._run_agent(issue, stage, st)
 
         success = outcome.kind in ("done", "approved", "changes_requested", "split")
         self.state.finish_run(
@@ -64,6 +65,7 @@ class Worker:
             pr_number=outcome.pr,
             log_path=str(log_path),
         )
+        self._post_metrics(issue, stage, outcome, run_metrics)
         self._transition(issue, stage, outcome, st, timed_out)
 
     # -- claim ------------------------------------------------------------
@@ -93,10 +95,14 @@ class Worker:
 
     # -- agent execution ----------------------------------------------------
 
-    def _run_agent(self, issue: int, stage: str, st: IssueState) -> tuple[stages.Outcome, Path, bool]:
+    def _run_agent(
+        self, issue: int, stage: str, st: IssueState
+    ) -> tuple[stages.Outcome, "object | None", Path, bool]:
         agent_cfg = self.cfg.agent_config(stage)
         prompt = self._build_prompt(issue, stage, st)
-        cmd = [self.cfg.qwen_bin, "-y", "-p", prompt]
+        # stream-json: live JSONL events on stdout, final 'result' event
+        # carries usage/stats for the metrics comment (service/metrics.py).
+        cmd = [self.cfg.qwen_bin, "-y", "-o", "stream-json", "-p", prompt]
         if agent_cfg.model:
             cmd[1:1] = ["-m", agent_cfg.model]
         # TODO: pass reasoning_effort once the flag for the installed qwen
@@ -112,7 +118,24 @@ class Worker:
         log.info("%s#%s: launching: %s", self.repo.repo, issue, " ".join(cmd[:3]) + " ...")
 
         output, timed_out = self._spawn(cmd, log_path)
-        return self._parse_outcome(output), log_path, timed_out
+        text, run_metrics = parse_run_output(output)
+        # Fall back to the raw output when qwen produced no JSON events
+        # (e.g. an auth/startup error printed as plain text).
+        outcome = self._parse_outcome(text or output)
+        return outcome, run_metrics, log_path, timed_out
+
+    def _post_metrics(self, issue: int, stage: str, outcome: stages.Outcome, run_metrics) -> None:
+        """Best-effort: post the run's inference metrics to the issue."""
+        if run_metrics is None:
+            log.warning("issue #%s: no run metrics parsed; skipping metrics comment", issue)
+            return
+        try:
+            effort = self.cfg.agent_config(stage).reasoning_effort
+            self.gh.post_comment(
+                issue, render_metrics_comment(stage, outcome.kind, run_metrics, effort)
+            )
+        except Exception as exc:  # never let metrics posting break the pipeline
+            log.warning("issue #%s: failed to post metrics comment: %s", issue, exc)
 
     def _build_prompt(self, issue: int, stage: str, st: IssueState) -> str:
         skill = stages.SKILL_FOR_STAGE[stage]
