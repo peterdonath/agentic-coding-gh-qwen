@@ -35,8 +35,75 @@ Each pipeline stage can run with a different model and reasoning effort
 (config-driven); agents run headless in `-y` (yolo) mode. A read-only status
 dashboard with streamed live agent output is planned as a follow-up.
 
-## Deployment
+## How to run this project
 
-The orchestration service runs on a VM (one of the user's servers), not on a
-development machine. It requires a GitHub token scoped to the target repository
-and a checkout of this repository for the agent skills.
+The service runs on a VM (one of your servers) that has network access to
+GitHub. Everything below happens there.
+
+### Prerequisites
+
+- Python **3.11+**, `git`, and the `gh` CLI (authenticated with write access
+  to every target repository)
+- The `qwen` CLI installed and authenticated — it executes the agent stages
+- A GitHub token (classic PAT with `repo` scope, or fine-grained with issues/PR
+  access) exported as `GH_TOKEN`; it must reach every configured repository
+
+### Install
+
+```bash
+git clone https://github.com/peterdonath/agentic-coding-gh-qwen.git
+cd agentic-coding-gh-qwen
+uv sync            # or: python3 -m venv .venv && .venv/bin/pip install -e .
+```
+
+### Configure
+
+```bash
+cp config.example.yaml config.yaml
+```
+
+Edit `config.yaml`: list each repository under `repositories:` with either an
+existing `workspace:` checkout or `clone: true` (the service clones into
+`clone_root/` and keeps it updated). Adjust `max_review_rounds`,
+`max_retries`, per-stage `agents:` models, and `deploy_command`. Then:
+
+```bash
+export GH_TOKEN=<your-token>
+```
+
+### Bootstrap labels (once per target repository)
+
+```bash
+./scripts/create_labels.sh owner/target-repo
+# or, config-driven: python -m service.bootstrap_labels --config config.yaml
+```
+
+### Install the skills into the agent runtime
+
+The agents run inside the **target** repository's checkout, so the skills in
+`skills/` must be visible to qwen there — copy `skills/*` into the target
+checkout's project skills directory (`.qwen/skills/`) or into the VM user's
+skills directory (`~/.qwen/skills/`).
+
+### Run
+
+```bash
+agent-service --config config.yaml --once   # single sweep, good first test
+agent-service --config config.yaml          # poll-and-work loop
+```
+
+For persistence on the VM, run it under systemd (`Restart=on-failure`,
+`After=network-online.target`) with `GH_TOKEN` supplied via an
+`EnvironmentFile` — never in the unit file or the repo.
+
+### Use the pipeline
+
+1. Write an issue (epic, story, or bug report) in a watched repository.
+2. Add the `agent:po` label — the PO agent picks it up within one poll
+   interval. Epics are split into story issues; stories travel
+   po → architect → developer → reviewer automatically.
+3. Answer `agent:*_needs_info` questions by commenting and restoring the
+   stage's trigger label.
+4. Watch progress in the issue comments: deliverables per stage plus a
+   metrics comment (model, tokens, tool calls, timing) after every run.
+   Escalations land on `agent:human_review_needed`; re-label to resume.
