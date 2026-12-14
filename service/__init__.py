@@ -1,0 +1,1 @@
+"""Label-driven agentic delivery pipeline: GitHub issues + headless Qwen Code."""

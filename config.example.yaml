@@ -1,0 +1,36 @@
+# Copy to config.yaml and adjust. Token comes from the environment
+# (GH_TOKEN by default), never from this file.
+
+repo: owner/name                  # target repository
+workspace: /srv/agent-repo        # path to the repository checkout on the VM
+
+poll_interval_seconds: 60
+max_retries: 2                    # stage retries before agent:human_review_needed
+max_review_rounds: 3              # dev<->review loop cap (X)
+agent_timeout_seconds: 3600       # kill a stage run that exceeds this
+
+deploy_command: ""                # run by the deployer stage after merge
+qwen_bin: qwen                    # qwen executable on the VM
+state_db: state.db                # sqlite state (counters, run history)
+runs_dir: runs                    # per-run agent output logs
+token_env: GH_TOKEN
+
+# Per-stage model / reasoning-effort overrides.
+# Stages not listed inherit from `default`; unset keys inherit too.
+agents:
+  default:
+    # model: <model-id>
+    reasoning_effort: medium
+  po:
+    # model: <cheap-model-id>
+    reasoning_effort: low
+  architect:
+    reasoning_effort: high
+  developer:
+    # model: <strong-model-id>
+    reasoning_effort: high
+  reviewer:
+    # model: <strong-model-id>
+    reasoning_effort: high
+  deploy:
+    reasoning_effort: low

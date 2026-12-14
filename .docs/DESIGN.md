@@ -88,17 +88,32 @@ comment and waiting for the user to answer and restore the trigger label.
   as well as the service log. This is a prerequisite for the dashboard
   (see Roadmap) and costs nothing to add up front.
 
+### Outcome contract
+
+The agent's final output must end with a machine-readable marker line:
+
+```
+AGENT_OUTCOME: {"outcome": "done"|"needs_info"|"failed", "detail": "..."}
+```
+
+(the reviewer stage uses `approved` / `changes_requested` and may include
+`"pr": <number>`). The worker parses the last marker from the run output; a
+missing or unparseable marker is treated as `failed`. The prompt template that
+imposes this contract lives in the worker, so skills stay label-agnostic.
+
 ### Durability
 
-- **Retry counter and review round count** live in machine-readable comment
-  markers (JSON in a comment), not labels — they survive service restarts and
-  don't pollute the label space.
+- **Retry counter and review round count** live in a local sqlite database
+  (`state.db`: `runs` history + per-issue counters). They survive restarts and
+  don't pollute the label space or issue threads; escalations still post
+  human-readable diagnostic comments.
 - **Failure policy**: bounded retries per stage (`N`, configurable); on
   exhaustion or hard error, label the issue `agent:human_review_needed` with
   a diagnostic comment.
-- **Startup reconciliation**: on boot, scan for stale `*_in_progress` issues
-  (crash leftovers); re-queue to the trigger label with a diagnostic comment,
-  escalating after repeated stale passes.
+- **Startup reconciliation**: on boot, mark orphaned `running` rows as
+  `killed`, scan for stale `*_in_progress` issues (crash leftovers), and
+  re-queue them to the trigger label — escalating to
+  `agent:human_review_needed` after `MAX_STALE_CLAIMS` repeated stale passes.
 
 ### Configuration
 
@@ -178,12 +193,25 @@ Not part of the initial implementation, but the design keeps the door open:
 ## Repository layout
 
 ```
-skills/           Qwen Code skills, one per pipeline stage
-  po/             business requirements
-  architect/      software architecture + implementation plan
-  developer/      implementation + PR
-  reviewer/       PR review
-  deployer/       post-merge deployment
-.docs/            this design documentation
-<service>         orchestration service (poller + worker + state machine) — TBD
+skills/                 Qwen Code skills, one per pipeline stage
+  po/                   business requirements
+  architect/            software architecture + implementation plan
+  developer/            implementation + PR
+  reviewer/             PR review
+  deployer/             post-merge deployment
+.docs/                  this design documentation
+service/                orchestration service
+  main.py               entry point: reconcile + poll-and-work loop
+  poller.py             sweep open issues, FIFO queue of claimable triggers
+  worker.py             claim, headless qwen run, outcome parsing, transitions
+  stages.py             label/stage definitions (single source of truth)
+  github.py             thin REST client (auth, rate-limit backoff)
+  state.py              sqlite: run history, retries, review rounds, stale claims
+  config.py             YAML config loading + validation
+  bootstrap_labels.py   idempotent creation of the agent:* labels
+config.example.yaml     copy to config.yaml; token via GH_TOKEN env
+pyproject.toml          Python >=3.11; httpx, PyYAML
 ```
+
+Run with `agent-service --config config.yaml` (or `python -m service.main`);
+`--once` performs a single sweep for testing.
