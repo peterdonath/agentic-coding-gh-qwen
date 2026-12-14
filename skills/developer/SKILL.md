@@ -32,7 +32,13 @@ requested changes — nothing else.
    stop and report.
 2. Create a branch: `agent/issue-<n>-<slug>`.
 3. Implement the plan's task breakdown, in order, following existing
-   codebase conventions.
+   codebase conventions. If the plan is organized as **subtask issues**
+   (the architect decomposed the story), work through them in the listed
+   order; when a subtask is complete and its work is committed, close that
+   subtask issue with a short comment noting the commit(s):
+   `gh issue close <subtask> --comment "Done in <sha(s)>, part of #<story>."`
+   Never close the story issue itself — the PR does that — and never add
+   labels.
 4. Add/update tests per the plan's test strategy. Run the full test suite
    and lint; fix failures before proceeding.
 5. Commit with clear messages; push the branch.

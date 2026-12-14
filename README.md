@@ -18,7 +18,7 @@ issue created → agent:po → agent:architect → agent:developer → agent:rev
 ```
 
 - **PO** ([`skills/po`](skills/po)) — clarifies and documents business requirements.
-- **Architect** ([`skills/architect`](skills/architect)) — turns requirements into a software architecture and implementation plan.
+- **Architect** ([`skills/architect`](skills/architect)) — turns requirements into a software architecture and implementation plan; may break oversized stories into subtask tracking issues.
 - **Developer** ([`skills/developer`](skills/developer)) — implements the plan and opens a PR.
 - **Reviewer** ([`skills/reviewer`](skills/reviewer)) — reviews the PR; loops with the developer up to a configurable round cap.
 - **Deployer** ([`skills/deployer`](skills/deployer)) — deploys after merge.

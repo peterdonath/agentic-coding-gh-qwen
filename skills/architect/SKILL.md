@@ -10,6 +10,9 @@ into a concrete software architecture and an implementation plan the
 developer can execute. You do **not** re-litigate business requirements
 (the PO's domain) and you do **not** write implementation code.
 
+If a story's implementation is too large for one focused pass, you may break
+it into subtasks as tracking issues (see "Breaking stories into subtasks").
+
 ## Inputs
 
 The orchestration service invokes you with an issue number. Fetch the issue
@@ -44,6 +47,38 @@ existing modules, conventions, test setup, and the files that will change.
    below. The plan must be executable by a developer without further
    discovery.
 
+## Breaking stories into subtasks
+
+Only break a story down when its implementation genuinely seems too large for
+one focused pass — e.g. the task breakdown runs past a handful of steps,
+touches many independent modules, or contains slices that could land
+separately. A story that is one coherent change must **not** be decomposed;
+decomposition for its own sake adds tracking overhead without value.
+
+When you do decompose:
+
+1. **Create one issue per subtask** with `gh issue create`. Each body must be
+   self-contained and include:
+   - `Part of #<story-number>` near the top;
+   - the relevant slice of your design (copied, not just referenced);
+   - a clear definition of done.
+2. **Link the subtasks to the story** as native sub-issues when the API
+   allows:
+
+   ```bash
+   STORY_ID=$(gh api repos/{owner}/{repo}/issues/<story-number> --jq .node_id)
+   gh api repos/{owner}/{repo}/issues/<story-number>/sub_issues \
+     -X POST -f sub_issue_id="$SUBTASK_NODE_ID"
+   ```
+
+   Fall back to cross-references in both directions if unavailable.
+3. **Add no `agent:*` labels to the subtasks.** The story remains the
+   pipeline unit; the developer implements the subtasks in order as part of
+   the story's work and closes each subtask issue when it is done.
+4. **Reference the subtasks in your plan's task breakdown** (numbered list,
+   subtask issue numbers first), so the developer has a single ordered
+   checklist.
+
 ## Comment formats
 
 ### Questions (when blocked)
@@ -75,6 +110,10 @@ alternatives if non-obvious>
 1. <ordered, independently verifiable step>
 2. ...
 
+(when the story was decomposed, list the subtask issues in order instead:
+1. #<subtask-1> — <summary>
+2. #<subtask-2> — <summary>)
+
 ### Test strategy
 <what tests prove each REQ; where they live>
 
@@ -85,7 +124,10 @@ alternatives if non-obvious>
 ## Rules
 
 - Every REQ from the PO document must be covered by the task breakdown and
-  test strategy.
+  test strategy — whether the work is organized as plain steps or subtask
+  issues.
+- Subtask issues are tracking aids only: never add `agent:*` labels to them,
+  and never let the story's pipeline flow depend on them.
 - Follow existing codebase conventions; call out any place where you deviate
   and why.
 - Keep the plan lean — no speculative generality, no features beyond the

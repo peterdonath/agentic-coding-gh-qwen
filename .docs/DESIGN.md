@@ -52,6 +52,10 @@ comment and waiting for the user to answer and restore the trigger label.
   `*_in_progress` label. If the swap fails (label already gone — a human
   intervened), the issue is skipped.
 - **PO done** → `agent:architect`. **Architect done** → `agent:developer`.
+- **Architect subtask breakdown**: when a story's implementation is too
+  large, the architect may create subtask issues linked to the story (no
+  `agent:*` labels). The story remains the pipeline unit; the developer
+  implements the subtasks in order and closes each as its work lands.
 - **PO split (epic)**: the PO decomposes the epic into story issues (created
   via `gh issue create`, linked as native sub-issues, no `agent:*` labels —
   the user triages stories into the pipeline), then removes the epic's
