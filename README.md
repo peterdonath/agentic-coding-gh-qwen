@@ -65,7 +65,9 @@ cp config.example.yaml config.yaml
 Edit `config.yaml`: list each repository under `repositories:` with either an
 existing `workspace:` checkout or `clone: true` (the service clones into
 `clone_root/` and keeps it updated). Adjust `max_review_rounds`,
-`max_retries`, per-stage `agents:` models, and `deploy_command`. Then:
+`max_retries`, per-stage `agents:` models, and `deploy_command`. Optionally
+configure a `project:` section to move claimed issues to "In progress" on a
+GitHub Projects board. Then:
 
 ```bash
 export GH_TOKEN=<your-token>

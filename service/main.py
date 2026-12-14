@@ -12,6 +12,7 @@ from . import stages
 from .config import Config, RepoConfig, load
 from .github import GitHub
 from .poller import sweep
+from .projects import ProjectBoard
 from .state import State
 from .worker import Worker
 from .workspace import ensure_workspace
@@ -59,7 +60,9 @@ def reconcile(gh: GitHub, state: State, repo_cfg: RepoConfig) -> None:
             state.save_issue_state(st)
 
 
-def process_repo(repo_cfg: RepoConfig, gh: GitHub, state: State, cfg: Config) -> None:
+def process_repo(
+    repo_cfg: RepoConfig, gh: GitHub, state: State, cfg: Config, board: ProjectBoard | None = None
+) -> None:
     """One sweep + work pass for a single repository. Never raises."""
     try:
         workspace = ensure_workspace(repo_cfg, cfg.clone_root)
@@ -76,7 +79,7 @@ def process_repo(repo_cfg: RepoConfig, gh: GitHub, state: State, cfg: Config) ->
     for issue, stage in queue:
         if shutdown:
             return
-        worker = Worker(cfg, gh, state, repo_cfg, workspace)
+        worker = Worker(cfg, gh, state, repo_cfg, workspace, board=board)
         try:
             worker.process(issue, stage)
         except RuntimeError as exc:
@@ -106,6 +109,13 @@ def main(argv: list[str] | None = None) -> int:
         log.info("marked %s orphaned run(s) as killed", killed)
 
     clients = {rc.repo: GitHub(cfg.token, rc.repo) for rc in cfg.repositories}
+    # One board instance for all repos: the GraphQL client is token-scoped,
+    # not repo-scoped, and item IDs are cached per (repo, issue).
+    board = (
+        ProjectBoard(next(iter(clients.values())).client, cfg.project)
+        if cfg.project and clients
+        else None
+    )
 
     signal.signal(signal.SIGINT, _handle_signal)
     signal.signal(signal.SIGTERM, _handle_signal)
@@ -121,7 +131,7 @@ def main(argv: list[str] | None = None) -> int:
             for rc in cfg.repositories:
                 if shutdown:
                     break
-                process_repo(rc, clients[rc.repo], state, cfg)
+                process_repo(rc, clients[rc.repo], state, cfg, board)
             if args.once:
                 break
             # Sleep in short increments so signals are honored promptly.

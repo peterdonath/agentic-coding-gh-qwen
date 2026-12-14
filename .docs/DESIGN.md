@@ -62,8 +62,13 @@ comment and waiting for the user to answer and restore the trigger label.
   pipeline labels. The epic itself never travels the pipeline; it stays open
   until all its stories are closed, then a human closes it.
 - **Developer done** → PR opened, `agent:reviewer`.
-- **Reviewer approved** → service squash-merges (`gh pr merge --squash
-  --delete-branch`), closes the issue, adds `agent:deploy`.
+- **Reviewer approved** → service removes `agent:reviewer_in_progress`
+  (before the merge, so the claim label can never outlive the run; restored
+  if the merge itself fails), squash-merges with `delete_branch: true`,
+  closes the issue (**idempotent** — the PR's `Closes #N` usually
+  auto-closes it at merge time, and a blind close-PATCH would 422), then
+  adds `agent:deploy`. Because the issue is closed at that point, the
+  poller picks the deploy trigger up from **closed** issues too.
 - **Reviewer requested changes** → `agent:developer` with round counter
   incremented. Round counter exceeds configured cap `X` →
   `agent:human_review_needed`.
@@ -248,6 +253,18 @@ installed Qwen Code version at implementation time.)
 
 Authentication via `GH_TOKEN` environment variable, scoped to the single
 target repository.
+
+## Project board integration (optional)
+
+When the config has a `project:` section (`owner`, `number`, optional
+`status_field` / `in_progress` names), the service moves claimed issues to
+the configured status column (e.g. "Backlog" → "In progress") via the GitHub
+Projects V2 GraphQL API (`service/projects.py`). Field/option/item IDs are
+resolved lazily and cached per process; issues already on the board are
+found by search before attempting to add. All operations are **best-effort** —
+failures (including a missing `project` token scope) are logged and never
+break the pipeline. Requires a token with Projects access (classic PAT:
+`project` scope).
 
 ## Roadmap: status dashboard (deferred)
 
