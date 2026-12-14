@@ -150,11 +150,58 @@ YAML config file. **Multiple repositories** are watched via a
 The legacy single-repo form (top-level `repo`/`workspace`/`deploy_command`)
 is still accepted.
 
-**Workspace handling**: for cloned repos the service best-effort syncs
-(fetch + fast-forward the default branch) before each agent run; it never
-resets, so unpushed work from an interrupted run survives. For
-`workspace:` checkouts the same sync applies — point it at a dedicated
-checkout the agents may modify.
+**Workspace handling**: see "Branch strategy" below — the service syncs the
+workspace before PO-stage runs only, and never resets it.
+
+## Branch strategy
+
+Branch handling is spread across the service and the skills; this section
+consolidates it.
+
+### Entering the pipeline: PO syncs the workspace
+
+The **PO is the first stage of every pipeline pass**, so workspace hygiene
+belongs to it: before a PO run the service best-effort syncs the checkout —
+`git fetch --prune`, `git checkout <default-branch>`, `git pull --ff-only`
+(`service/workspace.py`). The default branch is resolved via
+`origin/HEAD`, falling back to `main`/`master`. The sync never resets or
+cleans, so unpushed work from an interrupted run survives; failures are
+logged as warnings and the run proceeds. Later stages are **not** force-checked-out —
+they build on whatever git state the previous stage left, which is what lets
+the developer's branch persist across review rounds.
+
+### The developer is the first stage that modifies
+
+The developer skill creates the work branch from the **latest** default
+branch, not the local HEAD:
+
+```bash
+git fetch origin
+git checkout -b agent/issue-<n>-<slug> origin/<default-branch>
+```
+
+This keeps the branch current even when an issue enters the pipeline at a
+later stage (e.g. a human labels it `agent:developer` directly, skipping
+the PO sync). Review feedback is handled on the **same branch**: the
+developer checks it out (`git checkout <branch> && git pull --ff-only`) and
+pushes to it; force-pushing over reviewed commits is forbidden.
+
+### Deletion on merge
+
+On reviewer approval the service squash-merges with
+`delete_branch: true` (`service/github.py: merge_pr`), so GitHub deletes
+the head branch server-side. Stale remote-tracking refs on the VM are
+cleaned by the `fetch --prune` of the next PO sync. The branch-naming
+convention (`agent/issue-<n>-`) is also the fallback mechanism for
+discovering an issue's PR (`github.py: find_pr_for_issue`).
+
+### Other stages
+
+- **Architect** reads the workspace but changes nothing.
+- **Reviewer** works off `gh pr diff` / PR comments; it does not need a
+  checked-out branch.
+- **Deployer** updates the deployment checkout to the merged state per its
+  skill (separate concern from feature branches).
 
 **Scheduling**: each sweep iterates repositories in config order; within a
 repository, issues are processed FIFO by issue number. A failing repo

@@ -137,5 +137,5 @@ class GitHub:
         self._request(
             "PUT",
             self._repo_url(f"/pulls/{pr}/merge"),
-            json={"merge_method": "squash"},
+            json={"merge_method": "squash", "delete_branch": True},
         )

@@ -30,7 +30,13 @@ requested changes — nothing else.
 1. Read the `## PO — Business Requirements` and
    `## Architect — Implementation Plan` comments. If either is missing,
    stop and report.
-2. Create a branch: `agent/issue-<n>-<slug>`.
+2. Create the work branch from the latest default branch (you are the
+   first stage that modifies the workspace):
+
+   ```bash
+   git fetch origin
+   git checkout -b agent/issue-<n>-<slug> origin/<default-branch>
+   ```
 3. Implement the plan's task breakdown, in order, following existing
    codebase conventions. If the plan is organized as **subtask issues**
    (the architect decomposed the story), work through them in the listed
@@ -50,10 +56,12 @@ requested changes — nothing else.
 ### Review feedback (PR exists)
 
 1. Read every unresolved reviewer comment on the PR.
-2. Address each requested change; push to the same branch.
-3. Reply to each reviewer comment stating what you changed (or why you
+2. Check out the PR's existing branch (`git checkout <branch>` followed by
+   `git pull --ff-only`); do not create a new one.
+3. Address each requested change; push to the same branch.
+4. Reply to each reviewer comment stating what you changed (or why you
    disagree, with evidence — the reviewer decides).
-4. Do not expand scope beyond the requested changes.
+5. Do not expand scope beyond the requested changes.
 
 ## Rules
 

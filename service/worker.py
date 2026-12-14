@@ -44,7 +44,13 @@ class Worker:
         if not self._claim(issue, stage):
             return
 
-        sync_workspace(self.workspace_dir)
+        # Workspace hygiene belongs to the pipeline's first stage: every pass
+        # enters on an up-to-date default branch via the PO run. Later stages
+        # build on whatever state the previous stage left — the developer's
+        # branch must survive across review rounds, so no forced checkout.
+        if stage == "po":
+            sync_workspace(self.workspace_dir)
+
         st = self.state.issue_state(self.repo.repo, issue)
         run_id = self.state.start_run(self.repo.repo, issue, stage)
         log.info("%s#%s: running stage %s (run %s)", self.repo.repo, issue, stage, run_id)
