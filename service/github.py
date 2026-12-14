@@ -109,6 +109,16 @@ class GitHub:
     def post_comment(self, issue: int, body: str) -> None:
         self._request("POST", self._repo_url(f"/issues/{issue}/comments"), json={"body": body})
 
+    def set_issue_status(self, issue: int, status: str) -> None:
+        """Set the native issue status (public preview): Draft, Backlog, Todo,
+        In progress, In review, Done, Not planned, Duplicate. New issues
+        start as Backlog. Raises RuntimeError when the repository lacks the
+        feature or the token lacks permission — callers treat it as
+        best-effort."""
+        self._request(
+            "PATCH", self._repo_url(f"/issues/{issue}"), json={"status": status}
+        )
+
     def close_issue(self, issue: int) -> None:
         """Idempotent: a squash-merged PR with 'Closes #N' auto-closes the
         issue, and a blind PATCH then fails with 422."""
