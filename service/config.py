@@ -8,6 +8,8 @@ from pathlib import Path
 
 import yaml
 
+from .projects import ProjectConfig
+
 STAGES = ("po", "architect", "developer", "reviewer", "deploy")
 
 
@@ -37,6 +39,7 @@ class RepoConfig:
 @dataclass
 class Config:
     repositories: list[RepoConfig] = field(default_factory=list)
+    project: ProjectConfig | None = None
     clone_root: str = "workspaces"
     poll_interval_seconds: int = 60
     max_retries: int = 2
@@ -79,6 +82,25 @@ def _parse_agents(raw: dict) -> dict[str, AgentConfig]:
     return agents
 
 
+def _parse_project(raw: object) -> ProjectConfig:
+    if not isinstance(raw, dict):
+        raise ValueError("config: 'project' must be a mapping")
+    unknown = set(raw) - {"owner", "number", "status_field", "in_progress"}
+    if unknown:
+        raise ValueError(f"config: project: unknown keys: {sorted(unknown)}")
+    if not raw.get("owner"):
+        raise ValueError("config: project.owner is required")
+    number = raw.get("number")
+    if not isinstance(number, int):
+        raise ValueError("config: project.number is required (integer project number)")
+    return ProjectConfig(
+        owner=raw["owner"],
+        number=number,
+        status_field=raw.get("status_field", "Status"),
+        in_progress=raw.get("in_progress", "In progress"),
+    )
+
+
 def _parse_repo(raw: object) -> RepoConfig:
     if not isinstance(raw, dict):
         raise ValueError("config: each repository entry must be a mapping")
@@ -102,6 +124,7 @@ def load(path: str | Path) -> Config:
 
     agents_raw = raw.pop("agents", None) or {}
     repos_raw = raw.pop("repositories", None)
+    project_raw = raw.pop("project", None)
 
     # Deprecated single-repo form: repo/workspace/deploy_command at top level.
     legacy = {key: raw.pop(key) for key in ("repo", "workspace", "deploy_command") if key in raw}
@@ -133,7 +156,12 @@ def load(path: str | Path) -> Config:
             raise ValueError(f"config: duplicate repository entry: {rc.repo}")
         seen.add(rc.repo)
 
-    cfg = Config(repositories=repositories, agents=_parse_agents(agents_raw), **raw)
+    cfg = Config(
+        repositories=repositories,
+        agents=_parse_agents(agents_raw),
+        project=_parse_project(project_raw) if project_raw is not None else None,
+        **raw,
+    )
     if cfg.max_review_rounds < 1:
         raise ValueError("config: max_review_rounds must be >= 1")
     if cfg.poll_interval_seconds < 10:

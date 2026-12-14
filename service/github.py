@@ -79,11 +79,11 @@ class GitHub:
                 return issues
             page += 1
 
-    def list_issues_by_label(self, label: str) -> list[dict]:
+    def list_issues_by_label(self, label: str, state: str = "open") -> list[dict]:
         resp = self._request(
             "GET",
             self._repo_url("/issues"),
-            params={"state": "open", "labels": label, "per_page": 100},
+            params={"state": state, "labels": label, "per_page": 100},
         )
         return resp.json()
 
@@ -110,6 +110,12 @@ class GitHub:
         self._request("POST", self._repo_url(f"/issues/{issue}/comments"), json={"body": body})
 
     def close_issue(self, issue: int) -> None:
+        """Idempotent: a squash-merged PR with 'Closes #N' auto-closes the
+        issue, and a blind PATCH then fails with 422."""
+        current = self.get_issue(issue)
+        if current.get("state") == "closed":
+            log.info("issue #%s already closed; skipping close", issue)
+            return
         self._request("PATCH", self._repo_url(f"/issues/{issue}"), json={"state": "closed"})
 
     # -- pull requests ---------------------------------------------------

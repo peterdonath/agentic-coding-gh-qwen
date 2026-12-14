@@ -27,12 +27,21 @@ OUTCOME_RE = re.compile(r"AGENT_OUTCOME:\s*(\{.*\})")
 
 
 class Worker:
-    def __init__(self, cfg: Config, gh: GitHub, state: State, repo: RepoConfig, workspace_dir: Path):
+    def __init__(
+        self,
+        cfg: Config,
+        gh: GitHub,
+        state: State,
+        repo: RepoConfig,
+        workspace_dir: Path,
+        board=None,
+    ):
         self.cfg = cfg
         self.gh = gh
         self.state = state
         self.repo = repo
         self.workspace_dir = workspace_dir
+        self.board = board  # optional projects.ProjectBoard
         self.runs_dir = Path(cfg.runs_dir) / repo.slug
         self.runs_dir.mkdir(parents=True, exist_ok=True)
 
@@ -44,6 +53,8 @@ class Worker:
             return
         if not self._claim(issue, stage):
             return
+
+        self._mark_project_in_progress(issue)
 
         # Workspace hygiene belongs to the pipeline's first stage: every pass
         # enters on an up-to-date default branch via the PO run. Later stages
@@ -92,6 +103,17 @@ class Worker:
                 log.error("issue #%s: could not restore trigger label — reconcile will recover", issue)
             return False
         return True
+
+    def _mark_project_in_progress(self, issue: int) -> None:
+        """Best-effort: move the issue to 'In progress' on the project board."""
+        if self.board is None:
+            return
+        try:
+            node_id = self.gh.get_issue(issue)["node_id"]
+        except RuntimeError as exc:
+            log.warning("issue #%s: cannot fetch node_id for project board: %s", issue, exc)
+            return
+        self.board.mark_in_progress(self.repo.repo, issue, node_id)
 
     # -- agent execution ----------------------------------------------------
 
@@ -304,11 +326,19 @@ class Worker:
                 self._escalate(issue, "reviewer", "approved but no PR number known")
                 return
             log.info("issue #%s: review approved; squash-merging PR #%s", issue, pr)
-            self.gh.merge_pr(pr)
-            self.gh.close_issue(issue)
             self.state.save_issue_state(st)
-            # Close the loop: drop in_progress, hand off to the deployer.
+            # Drop the claim label BEFORE merging so it can never outlive the
+            # run; restore it if the merge itself fails, so the issue stays
+            # reconcilable instead of unclaimed.
             self.gh.remove_label(issue, in_progress)
+            try:
+                self.gh.merge_pr(pr)
+            except RuntimeError:
+                self.gh.add_label(issue, in_progress)
+                raise
+            # close_issue is idempotent — the PR's "Closes #N" usually
+            # auto-closed the issue at merge time already.
+            self.gh.close_issue(issue)
             self.gh.add_label(issue, stages.DEPLOY)
             return
 
