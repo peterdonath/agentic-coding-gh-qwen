@@ -3,7 +3,7 @@
 # to every repository listed below.
 
 # Repositories to watch. Each entry needs 'repo' plus ONE of:
-#   workspace: <path>   use an existing checkout on the VM
+#   workspace: <path>   use an existing checkout on the host
 #   clone: true         the service clones into clone_root/<owner>__<repo>
 #                       (and keeps it fast-forwarded before each run)
 repositories:
@@ -24,7 +24,7 @@ max_retries: 2                      # stage retries before agent:human_review_ne
 max_review_rounds: 3                # dev<->review loop cap (X)
 agent_timeout_seconds: 3600         # kill a stage run that exceeds this
 
-qwen_bin: qwen                      # qwen executable on the VM
+qwen_bin: qwen                      # qwen executable
 state_db: state.db                  # sqlite state (counters, run history)
 runs_dir: runs                      # per-run agent output logs
 token_env: GH_TOKEN

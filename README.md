@@ -3,10 +3,10 @@
 Agentic coding orchestration using GitHub issues as the work queue and headless
 Qwen Code agents as the workers.
 
-GitHub issues drive a label-based pipeline; a polling service running on a VM
-picks up labeled issues and executes each stage by invoking Qwen Code with the
-skills in [`skills/`](skills/). All GitHub connectivity is outbound-only — no
-public endpoints, no GitHub Actions.
+GitHub issues drive a label-based pipeline; a polling service picks up labeled
+issues and executes each stage by invoking Qwen Code with the skills in
+[`skills/`](skills/). All GitHub connectivity is outbound-only — no public
+endpoints, no GitHub Actions.
 
 ## Pipeline
 
@@ -37,8 +37,8 @@ dashboard with streamed live agent output is planned as a follow-up.
 
 ## How to run this project
 
-The service runs on a VM (one of your servers) that has network access to
-GitHub. Everything below happens there.
+The service runs on any host with network access to GitHub — a VM, a server,
+or a container. The steps below assume a Linux environment.
 
 ### Prerequisites
 
@@ -82,8 +82,8 @@ export GH_TOKEN=<your-token>
 
 The agents run inside the **target** repository's checkout, so the skills in
 `skills/` must be visible to qwen there — copy `skills/*` into the target
-checkout's project skills directory (`.qwen/skills/`) or into the VM user's
-skills directory (`~/.qwen/skills/`).
+checkout's project skills directory (`.qwen/skills/`) or into the service
+user's skills directory (`~/.qwen/skills/`).
 
 ### Run
 
@@ -92,7 +92,7 @@ agent-service --config config.yaml --once   # single sweep, good first test
 agent-service --config config.yaml          # poll-and-work loop
 ```
 
-For persistence on the VM, run it under systemd (`Restart=on-failure`,
+For persistence, run it under systemd (`Restart=on-failure`,
 `After=network-online.target`) with `GH_TOKEN` supplied via an
 `EnvironmentFile` — never in the unit file or the repo.
 

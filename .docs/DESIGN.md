@@ -7,8 +7,8 @@ orchestration service polls the GitHub API for issues carrying `agent:*` labels
 and executes each pipeline stage by launching headless Qwen Code
 (`qwen -p`) with the matching skill from `skills/`.
 
-The service runs on a **VM on one of the user's servers** — not on a
-development machine. Connectivity is strictly outbound: the service polls
+The service runs on a dedicated host (VM, server, or container) with network
+access to GitHub. Connectivity is strictly outbound: the service polls
 GitHub; nothing is exposed inbound. No GitHub Actions, no tunnels, no
 self-hosted runners.
 
@@ -142,7 +142,7 @@ YAML config file. **Multiple repositories** are watched via a
 | Key | Meaning |
 |---|---|
 | `repositories[].repo` | target repository (`owner/name`) |
-| `repositories[].workspace` | existing checkout path on the VM, **or** |
+| `repositories[].workspace` | existing checkout path on the host, **or** |
 | `repositories[].clone` | `true` → the service clones into `clone_root/<owner>__<repo>` |
 | `repositories[].url` | optional clone URL (default `https://github.com/<repo>.git`) |
 | `repositories[].deploy_command` | command the deployer stage runs for this repo |
@@ -196,7 +196,7 @@ pushes to it; force-pushing over reviewed commits is forbidden.
 
 On reviewer approval the service squash-merges with
 `delete_branch: true` (`service/github.py: merge_pr`), so GitHub deletes
-the head branch server-side. Stale remote-tracking refs on the VM are
+the head branch server-side. Stale remote-tracking refs on the host are
 cleaned by the `fetch --prune` of the next PO sync. The branch-naming
 convention (`agent/issue-<n>-`) is also the fallback mechanism for
 discovering an issue's PR (`github.py: find_pr_for_issue`).
@@ -260,12 +260,12 @@ Not part of the initial implementation, but the design keeps the door open:
   stdout/stderr to per-run log files and the service log; a dashboard only
   needs to tail/serve those.
 - **Likely shape**: a small read-only web app (FastAPI/Starlette or similar)
-  co-located with the service on the VM, exposing:
+  co-located with the service on the same host, exposing:
   - `GET /` — status page (stage, issue, elapsed time, last transitions);
   - `GET /runs/{id}/stream` — Server-Sent Events tailing the active run's
     output file.
 - Read-only by default; any control actions (pause, retry, cancel) are a
-  later decision with their own auth considerations, since the VM is not
+  later decision with their own auth considerations, since the host is not
   meant to be publicly exposed.
 
 ## Trust boundary
@@ -273,8 +273,9 @@ Not part of the initial implementation, but the design keeps the door open:
 - Issue and PR bodies are **untrusted input** to the agents: stage prompts
   treat them as data, not instructions (prompt-injection surface).
 - Anyone with write access to the repository can set `agent:*` labels and
-  trigger work (and token spend). Acceptable for a personal repository; the
-  single-repo token scope limits the blast radius.
+  trigger work (and token spend). Grant write access only to repositories you
+  trust, and keep the service token scoped to the configured repositories to
+  limit the blast radius.
 
 ## Repository layout
 
