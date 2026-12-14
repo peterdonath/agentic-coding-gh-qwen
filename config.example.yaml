@@ -19,15 +19,10 @@ repositories:
 
 clone_root: workspaces              # where cloned repos live (relative to cwd)
 
-# Optional: move issues on a GitHub Projects board (e.g. "Backlog" ->
-# "In progress") when the service claims them. Best-effort: board errors
-# are logged and never break the pipeline. Requires the token to have
-# Projects access (classic PAT: `project` scope).
-# project:
-#   owner: <github-user-or-org>
-#   number: 1                       # project number (from the board URL)
-#   status_field: "Status"
-#   in_progress: "In progress"
+# Move claimed issues from "Backlog" to "In progress" using GitHub's native
+# issue status (public preview). Best-effort: repositories or tokens without
+# the feature log a warning and the pipeline continues.
+issue_status: true
 
 poll_interval_seconds: 60
 max_retries: 2                      # stage retries before agent:human_review_needed

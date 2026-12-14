@@ -34,14 +34,12 @@ class Worker:
         state: State,
         repo: RepoConfig,
         workspace_dir: Path,
-        board=None,
     ):
         self.cfg = cfg
         self.gh = gh
         self.state = state
         self.repo = repo
         self.workspace_dir = workspace_dir
-        self.board = board  # optional projects.ProjectBoard
         self.runs_dir = Path(cfg.runs_dir) / repo.slug
         self.runs_dir.mkdir(parents=True, exist_ok=True)
 
@@ -54,7 +52,7 @@ class Worker:
         if not self._claim(issue, stage):
             return
 
-        self._mark_project_in_progress(issue)
+        self._set_issue_in_progress(issue)
 
         # Workspace hygiene belongs to the pipeline's first stage: every pass
         # enters on an up-to-date default branch via the PO run. Later stages
@@ -104,16 +102,17 @@ class Worker:
             return False
         return True
 
-    def _mark_project_in_progress(self, issue: int) -> None:
-        """Best-effort: move the issue to 'In progress' on the project board."""
-        if self.board is None:
+    def _set_issue_in_progress(self, issue: int) -> None:
+        """Best-effort: move the issue from Backlog to 'In progress' using
+        the native issue status (config: issue_status)."""
+        if not self.cfg.issue_status:
             return
         try:
-            node_id = self.gh.get_issue(issue)["node_id"]
+            self.gh.set_issue_status(issue, "In progress")
         except RuntimeError as exc:
-            log.warning("issue #%s: cannot fetch node_id for project board: %s", issue, exc)
-            return
-        self.board.mark_in_progress(self.repo.repo, issue, node_id)
+            log.warning(
+                "issue #%s: could not set issue status to 'In progress': %s", issue, exc
+            )
 
     # -- agent execution ----------------------------------------------------
 
