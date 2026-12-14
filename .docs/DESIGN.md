@@ -1,0 +1,189 @@
+# Design: Label-Driven Agentic Delivery Pipeline
+
+## Overview
+
+GitHub issues act as the task queue ("leader board"). A single long-running
+orchestration service polls the GitHub API for issues carrying `agent:*` labels
+and executes each pipeline stage by launching headless Qwen Code
+(`qwen -p`) with the matching skill from `skills/`.
+
+The service runs on a **VM on one of the user's servers** — not on a
+development machine. Connectivity is strictly outbound: the service polls
+GitHub; nothing is exposed inbound. No GitHub Actions, no tunnels, no
+self-hosted runners.
+
+## Pipeline
+
+```
+issue created by user
+  → user adds agent:po
+  → PO agent            (business requirements)
+  → architect agent     (software architecture + implementation plan)
+  → developer agent     (implements, opens PR)
+  → reviewer agent      (reviews PR) ⇄ developer (review loop, capped)
+       ├─ approved  → squash-merge, close issue, add agent:deploy
+       └─ deadlock  → agent:human_review_needed
+  → deployer stage      (runs configured deploy command)
+```
+
+Each stage may enter a `needs_info` state, posting questions as an issue
+comment and waiting for the user to answer and restore the trigger label.
+
+## Label state machine
+
+| Label | Set by | Meaning / transition |
+|---|---|---|
+| `agent:po` | user | PO agent should pick up the issue |
+| `agent:po_in_progress` | service | PO agent is working (claim) |
+| `agent:po_needs_info` | PO agent | questions posted; waiting for user |
+| `agent:architect` | PO agent / service | Architect should pick up |
+| `agent:architect_in_progress` | service | Architect is working |
+| `agent:architect_needs_info` | architect agent | questions posted; waiting for user |
+| `agent:developer` | architect agent / reviewer | Developer should implement |
+| `agent:developer_in_progress` | service | Developer is working |
+| `agent:reviewer` | developer agent | Reviewer should review the PR |
+| `agent:reviewer_in_progress` | service | Reviewer is working |
+| `agent:deploy` | service (on merge) | Deployer should run |
+| `agent:human_review_needed` | service / any agent | Escalation; waits for a human |
+
+### Transitions
+
+- **Claim**: the worker removes the trigger label and adds the matching
+  `*_in_progress` label. If the swap fails (label already gone — a human
+  intervened), the issue is skipped.
+- **PO done** → `agent:architect`. **Architect done** → `agent:developer`.
+- **Developer done** → PR opened, `agent:reviewer`.
+- **Reviewer approved** → service squash-merges (`gh pr merge --squash
+  --delete-branch`), closes the issue, adds `agent:deploy`.
+- **Reviewer requested changes** → `agent:developer` with round counter
+  incremented. Round counter exceeds configured cap `X` →
+  `agent:human_review_needed`.
+- **needs_info re-pickup**: if an agent finds no new user comment since its
+  question, it re-asks once, then escalates to `agent:human_review_needed`.
+
+## Service mechanics
+
+### Poller
+
+- Polls every 30–60 s (configurable): one batched REST call listing open
+  issues, filtered locally by `agent:*` labels. Well within the 5,000
+  req/h authenticated limit; uses `If-None-Match`/ETag where possible and
+  honors `Retry-After` on 403/429.
+- **FIFO**: eligible issues processed in issue-number order, one at a time.
+
+### Worker
+
+- Single worker process, serialized by an internal lock — label swaps are not
+  atomic on the GitHub side, so exactly one claimer is required.
+- Executes the stage skill via headless Qwen Code in the repository checkout,
+  passing issue number, PR number (if any), and round count in the prompt.
+- Qwen Code is always started with `-y` (yolo mode) so the agent can edit,
+  test, commit, push, and open PRs without interactive approvals.
+- Each stage may run with a **different model and reasoning effort**,
+  resolved from the `agents:` config section (see Configuration); CLI flags /
+  settings for model selection are translated from that config at invocation
+  time.
+- Agent output is streamed: the worker reads the subprocess pipe line by
+  line and writes it to a per-run log file (`runs/<issue>-<stage>-<ts>.log`)
+  as well as the service log. This is a prerequisite for the dashboard
+  (see Roadmap) and costs nothing to add up front.
+
+### Durability
+
+- **Retry counter and review round count** live in machine-readable comment
+  markers (JSON in a comment), not labels — they survive service restarts and
+  don't pollute the label space.
+- **Failure policy**: bounded retries per stage (`N`, configurable); on
+  exhaustion or hard error, label the issue `agent:human_review_needed` with
+  a diagnostic comment.
+- **Startup reconciliation**: on boot, scan for stale `*_in_progress` issues
+  (crash leftovers); re-queue to the trigger label with a diagnostic comment,
+  escalating after repeated stale passes.
+
+### Configuration
+
+YAML config file:
+
+| Key | Meaning |
+|---|---|
+| `repo` | target repository (`owner/name`) |
+| `poll_interval_seconds` | poll frequency (default 60) |
+| `max_retries` | retries per stage before escalation (`N`) |
+| `max_review_rounds` | dev⇄review loop cap (`X`) |
+| `deploy_command` | command the deployer stage runs |
+| `workspace` | path to the repository checkout on the VM |
+| `agents` | per-stage model / reasoning-effort overrides (below) |
+
+### Per-agent model configuration
+
+Each stage can run with a different model and reasoning effort, so e.g. the
+PO can use a cheap/fast model while the architect and developer get a stronger
+one with higher reasoning effort:
+
+```yaml
+agents:
+  default:
+    model: <default-model>
+    reasoning_effort: medium
+  po:
+    model: <cheap-model>
+    reasoning_effort: low
+  architect:
+    reasoning_effort: high        # inherits default model
+  developer:
+    model: <strong-model>
+    reasoning_effort: high
+  reviewer:
+    model: <strong-model>
+    reasoning_effort: high
+  deployer:
+    reasoning_effort: low
+```
+
+The worker resolves `agents.<stage>` over `agents.default` and translates it
+into the corresponding Qwen Code CLI flags / settings for the invocation.
+(Exact flag names for model and reasoning effort to be confirmed against the
+installed Qwen Code version at implementation time.)
+
+Authentication via `GH_TOKEN` environment variable, scoped to the single
+target repository.
+
+## Roadmap: status dashboard (deferred)
+
+Not part of the initial implementation, but the design keeps the door open:
+
+- **Goal**: a web surface showing current pipeline status (which issue is in
+  which stage, queue depth, escalations) and — the final goal — **streamed
+  output of the currently running agent** live in the browser.
+- **Prerequisite built in from day one**: the worker already streams agent
+  stdout/stderr to per-run log files and the service log; a dashboard only
+  needs to tail/serve those.
+- **Likely shape**: a small read-only web app (FastAPI/Starlette or similar)
+  co-located with the service on the VM, exposing:
+  - `GET /` — status page (stage, issue, elapsed time, last transitions);
+  - `GET /runs/{id}/stream` — Server-Sent Events tailing the active run's
+    output file.
+- Read-only by default; any control actions (pause, retry, cancel) are a
+  later decision with their own auth considerations, since the VM is not
+  meant to be publicly exposed.
+
+## Trust boundary
+
+- Issue and PR bodies are **untrusted input** to the agents: stage prompts
+  treat them as data, not instructions (prompt-injection surface).
+- Anyone with write access to the repository can set `agent:*` labels and
+  trigger work (and token spend). Acceptable for a personal repository; the
+  single-repo token scope limits the blast radius.
+
+## Repository layout
+
+```
+skills/           Qwen Code skills, one per pipeline stage
+  po/             business requirements
+  architect/      software architecture + implementation plan
+  developer/      implementation + PR
+  reviewer/       PR review
+  deployer/       post-merge deployment
+.docs/            this design documentation
+<service>         orchestration service (poller + worker + state machine) — TBD
+```
