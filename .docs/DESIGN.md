@@ -269,24 +269,36 @@ Controlled by the `issue_status` config flag (default `true`). The update is
 and the pipeline continues. Status names are a fixed GitHub enum, so they
 are not configurable.
 
-## Roadmap: status dashboard (deferred)
+## Status dashboard
 
-Not part of the initial implementation, but the design keeps the door open:
+A **separate read-only process** (`agent-dashboard`, FastAPI/uvicorn) on the
+same host as the service. It shares nothing with the worker at runtime — it
+only reads the same `state.db` (sqlite opened `mode=ro`, service runs in WAL
+mode so concurrent reads are safe) and the `runs/` log files. It has **no
+GitHub access and needs no token**.
 
-- **Goal**: a web surface showing current pipeline status (which issue is in
-  which stage, queue depth, escalations) and — the final goal — **streamed
-  output of the currently running agent** live in the browser.
-- **Prerequisite built in from day one**: the worker already streams agent
-  stdout/stderr to per-run log files and the service log; a dashboard only
-  needs to tail/serve those.
-- **Likely shape**: a small read-only web app (FastAPI/Starlette or similar)
-  co-located with the service on the same host, exposing:
-  - `GET /` — status page (stage, issue, elapsed time, last transitions);
-  - `GET /runs/{id}/stream` — Server-Sent Events tailing the active run's
-    output file.
-- Read-only by default; any control actions (pause, retry, cancel) are a
-  later decision with their own auth considerations, since the host is not
-  meant to be publicly exposed.
+- **Endpoints**:
+  - `GET /` — single-page status UI (vanilla JS, no build step);
+  - `GET /api/status` — active runs (joined with per-issue review-round /
+    retry counters) + the last 50 finished runs;
+  - `GET /api/runs/{id}/stream` — **Server-Sent Events** tail of the run's
+    JSONL log: replays the last 300 lines as backlog, then follows the file
+    until the run leaves `running` (checked in the state db) and sends a
+    `done` event. Heartbeat comments keep the connection alive.
+- The frontend renders the stream-json events client-side (assistant text,
+  tool calls, final result) instead of raw JSONL.
+- **Enablers in the service**: `state.db` is opened in WAL mode, and the
+  worker records the run's `log_path` at start (not only at finish) so a
+  stream can attach mid-run.
+- **Config**: `dashboard: {enabled, host, port}` — `agent-dashboard` refuses
+  to start unless `enabled: true`. Bound to `127.0.0.1` by default; expose
+  only via an authenticated reverse proxy.
+- Run as a second systemd unit (`agent-dashboard.service`) next to
+  `agent-service`.
+
+Deferred: pipeline queue view from GitHub labels (queue depth per trigger,
+`*_needs_info`, escalations — read-only, ETag-cached) and any control
+actions (pause, retry, cancel), which carry their own auth considerations.
 
 ## Trust boundary
 
@@ -317,11 +329,16 @@ service/                orchestration service
   config.py             YAML config loading + validation (multi-repo)
   workspace.py          clone management + best-effort workspace sync
   bootstrap_labels.py   idempotent creation of the agent:* labels
+dashboard/              read-only status dashboard (separate process)
+  main.py               entry point: agent-dashboard
+  app.py                FastAPI: /api/status + SSE log tail (sqlite mode=ro)
+  index.html            single-page UI (vanilla JS, EventSource)
 scripts/
   create_labels.sh      standalone label bootstrap for any target repo
 config.example.yaml     copy to config.yaml; token via GH_TOKEN env
-pyproject.toml          Python >=3.11; httpx, PyYAML
+pyproject.toml          Python >=3.11; httpx, PyYAML, fastapi, uvicorn
 ```
 
 Run with `agent-service --config config.yaml` (or `python -m service.main`);
-`--once` performs a single sweep for testing.
+`--once` performs a single sweep for testing. The dashboard runs separately
+with `agent-dashboard --config config.yaml`.

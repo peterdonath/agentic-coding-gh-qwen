@@ -34,6 +34,14 @@ state_db: state.db                  # sqlite state (counters, run history)
 runs_dir: runs                      # per-run agent output logs
 token_env: GH_TOKEN
 
+# Read-only status dashboard (separate process: `agent-dashboard`).
+# Shows run status and streams the live output of the running agent.
+# It opens state.db and the run logs read-only and needs no GitHub token.
+dashboard:
+  enabled: false
+  host: 127.0.0.1                   # keep local unless behind an authenticated proxy
+  port: 8000
+
 # Per-stage model / reasoning-effort overrides (global; apply to all repos).
 # Stages not listed inherit from `default`; unset keys inherit too.
 agents:

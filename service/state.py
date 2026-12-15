@@ -50,6 +50,8 @@ class IssueState:
 class State:
     def __init__(self, path: str):
         self.db = sqlite3.connect(path)
+        # WAL lets the read-only dashboard read while the service writes.
+        self.db.execute("PRAGMA journal_mode=WAL")
         self.db.row_factory = sqlite3.Row
         self._migrate()
         self.db.executescript(SCHEMA)
@@ -110,6 +112,11 @@ class State:
         )
         self.db.commit()
         return cur.lastrowid
+
+    def set_run_log_path(self, run_id: int, log_path: str) -> None:
+        """Record the log file while the run is still live (dashboard tail)."""
+        self.db.execute("UPDATE runs SET log_path = ? WHERE id = ?", (log_path, run_id))
+        self.db.commit()
 
     def finish_run(
         self, run_id: int, status: str, *, pr_number: int | None = None, log_path: str | None = None
