@@ -98,6 +98,21 @@ For persistence, run it under systemd (`Restart=on-failure`,
 `After=network-online.target`) with `GH_TOKEN` supplied via an
 `EnvironmentFile` — never in the unit file or the repo.
 
+### Dashboard (optional)
+
+A read-only status page showing active and recent pipeline runs, with
+**live streaming of the currently running agent's output** in the browser:
+
+```bash
+# enable it in config.yaml first: dashboard: {enabled: true, host, port}
+agent-dashboard --config config.yaml
+```
+
+It opens `state.db` and the `runs/` logs **read-only** — it never touches
+pipeline state and needs no GitHub token. It binds to `127.0.0.1` by
+default; only expose it through an authenticated reverse proxy. Run it as a
+second systemd unit (`agent-dashboard.service`) alongside `agent-service`.
+
 ### Use the pipeline
 
 1. Write an issue (epic, story, or bug report) in a watched repository.

@@ -65,7 +65,7 @@ class Worker:
         run_id = self.state.start_run(self.repo.repo, issue, stage)
         log.info("%s#%s: running stage %s (run %s)", self.repo.repo, issue, stage, run_id)
 
-        outcome, run_metrics, log_path, timed_out = self._run_agent(issue, stage, st)
+        outcome, run_metrics, log_path, timed_out = self._run_agent(issue, stage, st, run_id)
 
         success = outcome.kind in ("done", "approved", "changes_requested", "split")
         self.state.finish_run(
@@ -117,7 +117,7 @@ class Worker:
     # -- agent execution ----------------------------------------------------
 
     def _run_agent(
-        self, issue: int, stage: str, st: IssueState
+        self, issue: int, stage: str, st: IssueState, run_id: int
     ) -> tuple[stages.Outcome, "object | None", Path, bool]:
         agent_cfg = self.cfg.agent_config(stage)
         prompt = self._build_prompt(issue, stage, st)
@@ -136,6 +136,8 @@ class Worker:
 
         ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         log_path = self.runs_dir / f"issue-{issue}-{stage}-{ts}.log"
+        # Recorded while the run is live so the dashboard can attach a tail.
+        self.state.set_run_log_path(run_id, str(log_path))
         log.info("%s#%s: launching: %s", self.repo.repo, issue, " ".join(cmd[:3]) + " ...")
 
         output, timed_out = self._spawn(cmd, log_path)

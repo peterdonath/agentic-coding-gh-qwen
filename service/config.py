@@ -35,6 +35,13 @@ class RepoConfig:
 
 
 @dataclass
+class DashboardConfig:
+    enabled: bool = False           # agent-dashboard refuses to start when false
+    host: str = "127.0.0.1"         # keep local unless behind an authenticated proxy
+    port: int = 8000
+
+
+@dataclass
 class Config:
     repositories: list[RepoConfig] = field(default_factory=list)
     issue_status: bool = True
@@ -48,6 +55,7 @@ class Config:
     runs_dir: str = "runs"
     token_env: str = "GH_TOKEN"
     agents: dict[str, AgentConfig] = field(default_factory=dict)
+    dashboard: DashboardConfig = field(default_factory=DashboardConfig)
 
     def agent_config(self, stage: str) -> AgentConfig:
         """Resolve per-stage settings over the `default` entry."""
@@ -80,6 +88,19 @@ def _parse_agents(raw: dict) -> dict[str, AgentConfig]:
     return agents
 
 
+def _parse_dashboard(raw: object) -> DashboardConfig:
+    raw = raw or {}
+    if not isinstance(raw, dict):
+        raise ValueError("config: 'dashboard' must be a mapping")
+    unknown = set(raw) - {"enabled", "host", "port"}
+    if unknown:
+        raise ValueError(f"config: dashboard: unknown keys: {sorted(unknown)}")
+    cfg = DashboardConfig(**raw)
+    if not 0 < cfg.port < 65536:
+        raise ValueError("config: dashboard.port must be between 1 and 65535")
+    return cfg
+
+
 def _parse_repo(raw: object) -> RepoConfig:
     if not isinstance(raw, dict):
         raise ValueError("config: each repository entry must be a mapping")
@@ -102,6 +123,7 @@ def load(path: str | Path) -> Config:
         raise ValueError("config: top level must be a mapping")
 
     agents_raw = raw.pop("agents", None) or {}
+    dashboard_raw = raw.pop("dashboard", None)
     repos_raw = raw.pop("repositories", None)
 
     # Deprecated single-repo form: repo/workspace/deploy_command at top level.
@@ -134,7 +156,12 @@ def load(path: str | Path) -> Config:
             raise ValueError(f"config: duplicate repository entry: {rc.repo}")
         seen.add(rc.repo)
 
-    cfg = Config(repositories=repositories, agents=_parse_agents(agents_raw), **raw)
+    cfg = Config(
+        repositories=repositories,
+        agents=_parse_agents(agents_raw),
+        dashboard=_parse_dashboard(dashboard_raw),
+        **raw,
+    )
     if cfg.max_review_rounds < 1:
         raise ValueError("config: max_review_rounds must be >= 1")
     if cfg.poll_interval_seconds < 10:

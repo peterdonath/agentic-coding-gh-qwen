@@ -1,0 +1,1 @@
+"""Read-only status dashboard for the agentic pipeline (separate process)."""
