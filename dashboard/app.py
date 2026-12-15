@@ -51,7 +51,11 @@ def _sse(payload: str) -> str:
 
 
 def _tail(path: Path, db_path: str, run_id: int):
-    """Yield SSE frames: backlog of the log, then live lines until the run ends."""
+    """Yield SSE frames for a run's log.
+
+    Finished runs: the whole file, then a done event. Running runs: the last
+    BACKLOG_LINES lines, then live lines until the run ends.
+    """
     yield ": agent run log tail\n\n"
 
     deadline = time.monotonic() + WAIT_FOR_FILE_SECONDS
@@ -62,37 +66,41 @@ def _tail(path: Path, db_path: str, run_id: int):
         time.sleep(POLL_SECONDS)
         yield ": ping\n\n"
 
+    con = _connect_ro(db_path)
+    row = con.execute("SELECT status FROM runs WHERE id = ?", (run_id,)).fetchone()
+    status = row["status"] if row is not None else "unknown"
+
     fh = path.open("r", errors="replace")
     try:
-        backlog = fh.readlines()[-BACKLOG_LINES:]
-        for line in backlog:
+        if status != "running":
+            for line in fh.readlines():
+                yield _sse(line)
+            yield "event: done\n" + _sse(json.dumps({"status": status}))
+            return
+
+        for line in fh.readlines()[-BACKLOG_LINES:]:
             yield _sse(line)
 
-        con = _connect_ro(db_path)
-        try:
-            idle = 0
-            while True:
-                chunk = fh.read()
-                if chunk:
-                    for line in chunk.splitlines(keepends=True):
-                        yield _sse(line)
-                    idle = 0
-                    continue
-                row = con.execute(
-                    "SELECT status FROM runs WHERE id = ?", (run_id,)
-                ).fetchone()
-                if row is None or row["status"] != "running":
-                    status = row["status"] if row else "unknown"
-                    yield "event: done\n" + _sse(json.dumps({"status": status}))
-                    return
-                time.sleep(POLL_SECONDS)
-                idle += 1
-                if idle % HEARTBEAT_LOOPS == 0:
-                    yield ": ping\n\n"
-        finally:
-            con.close()
+        idle = 0
+        while True:
+            chunk = fh.read()
+            if chunk:
+                for line in chunk.splitlines(keepends=True):
+                    yield _sse(line)
+                idle = 0
+                continue
+            row = con.execute("SELECT status FROM runs WHERE id = ?", (run_id,)).fetchone()
+            if row is None or row["status"] != "running":
+                final = row["status"] if row else "unknown"
+                yield "event: done\n" + _sse(json.dumps({"status": final}))
+                return
+            time.sleep(POLL_SECONDS)
+            idle += 1
+            if idle % HEARTBEAT_LOOPS == 0:
+                yield ": ping\n\n"
     finally:
         fh.close()
+        con.close()
 
 
 def create_app(cfg: Config) -> FastAPI:
