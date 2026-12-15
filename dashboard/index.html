@@ -107,6 +107,10 @@ const issueLink = (r) =>
   '<a href="https://github.com/' + esc(r.repo) + '/issues/' + r.issue +
   '" target="_blank" rel="noopener" style="color:var(--accent)">' + esc(r.repo) + "#" + r.issue + "</a>";
 
+const viewBtn = (r) =>
+  '<button class="stream" onclick="openStream(' + r.id + ', this.dataset.title)" data-title="' +
+  esc(r.repo) + "#" + r.issue + " · " + esc(r.stage) + '">view ▸</button>';
+
 async function refresh() {
   let data;
   try {
@@ -127,7 +131,7 @@ async function refresh() {
     ["review round", (r) => (r.review_round !== undefined ? r.review_round : "—")],
     ["retries", (r) => (r.retries !== undefined ? r.retries : "—")],
     ["started", (r) => fmtAgo(r.started_at) + " ago"],
-    ["", (r) => '<button class="stream" onclick="openStream(' + r.id + ', this.dataset.issue)" data-issue="' + esc(r.repo) + "#" + r.issue + '">stream ▸</button>'],
+    ["", viewBtn],
   ]);
 
   $("recent").innerHTML = runTable(data.recent, [
@@ -138,6 +142,7 @@ async function refresh() {
     ["started", (r) => fmtAgo(r.started_at) + " ago"],
     ["duration", (r) =>
       r.started_at && r.finished_at ? Math.round(r.finished_at - r.started_at) + " s" : "—"],
+    ["", viewBtn],
   ]);
 }
 
@@ -191,7 +196,7 @@ function raw(out, s) {
 function openStream(runId, label) {
   closeStream();
   $("stream-pane").style.display = "block";
-  $("stream-title").textContent = "live output — " + label + " (run " + runId + ")";
+  $("stream-title").textContent = "agent output — " + label + " (run " + runId + ")";
   $("stream-out").textContent = "";
   source = new EventSource("/api/runs/" + runId + "/stream");
   source.onmessage = (e) => renderLine(e.data);
