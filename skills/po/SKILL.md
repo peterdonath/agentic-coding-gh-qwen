@@ -69,31 +69,45 @@ first; split only once the requirements are settled.
 1. **Define the stories.** Each story must be one independently deliverable,
    testable slice of the epic, with its own acceptance criteria. Order them
    by dependency. Slice by value, not by technical layer.
-2. **Create one GitHub issue per story** with `gh issue create`. Each story
-   body must be self-contained (the architect may read only the story), and
-   include:
+2. **Create each story, then link it — one story at a time.** Work through the
+   list in dependency order and finish one story completely before starting the
+   next: create the issue, link it to the epic, move on. Linking is *not* a
+   tidy-up task at the end; a story that exists without its link is an
+   incomplete story, and nothing downstream will ever notice the missing link.
+
+   Each story body must be self-contained (the architect may read only the
+   story), and include:
    - `Part of #<epic-number>` near the top;
    - the relevant requirements from the epic's Business Requirements
      document (copy them — do not just reference);
    - acceptance criteria;
    - out-of-scope notes;
    - the line: `Merging this story must not close the parent epic.`
-3. **Link the stories to the epic** as native sub-issues when the API
-   allows (fetch the epic's node id and post to the sub-issues endpoint):
+
+   Link the story you just created:
 
    ```bash
-   EPIC_ID=$(gh api repos/{owner}/{repo}/issues/<epic-number> --jq .node_id)
+   STORY_ID=$(gh api repos/{owner}/{repo}/issues/<story-number> --jq .id)
+   printf '{"sub_issue_id": %s}\n' "$STORY_ID" > /tmp/sub-issue.json
    gh api repos/{owner}/{repo}/issues/<epic-number>/sub_issues \
-     -X POST -f sub_issue_id="$STORY_NODE_ID"
+     -X POST --input /tmp/sub-issue.json
    ```
 
-   If sub-issues are unavailable, fall back to cross-references in both
-   directions and a task list on the epic.
-4. **Do not add any `agent:*` labels to the stories.** The user triages each
+   `sub_issue_id` must be the issue's **global integer `id`** — not the GraphQL
+   `node_id`, and not the issue `number`. It has to reach the API as a JSON
+   *number*: `-f sub_issue_id=<id>` sends a string and is rejected with
+   `422 ... is not of type "integer"`, so build the JSON body as shown. A 422
+   reporting a *duplicate sub-issue* means the link is already in place, which
+   is fine.
+
+   If the endpoint is unavailable for the repository, fall back to
+   cross-references in both directions and a task list on the epic, and say in
+   the summary comment which form the stories are linked by.
+3. **Do not add any `agent:*` labels to the stories.** The user triages each
    story into the pipeline.
-5. **Post a summary comment on the epic** using the **Epic split** format
+4. **Post a summary comment on the epic** using the **Epic split** format
    below.
-6. **Remove the pipeline labels from the epic** — `agent:po_in_progress` and
+5. **Remove the pipeline labels from the epic** — `agent:po_in_progress` and
    the trigger label (`agent:po`) if still present:
 
    ```bash
@@ -102,6 +116,20 @@ first; split only once the requirements are settled.
 
    The epic must not travel through the pipeline itself; it stays open until
    all its stories are closed, then a human closes it.
+6. **Verify before you signal.** The service takes your outcome on trust and
+   checks nothing, so an unverified split silently leaves the epic
+   disconnected from its stories — and the epic then stays open forever with
+   no way to see what it contained. Read the state back and confirm all of:
+   the epic lists every story, each story body carries
+   `Part of #<epic-number>` and the "must not close the parent epic" line, and
+   the summary comment exists. Fix anything missing before moving on.
+
+   ```bash
+   cat > /tmp/check.json <<JSON
+   {"query":"query{repository(owner:\"OWNER\",name:\"REPO\"){issue(number:EPIC){subIssues(first:100){nodes{number}}}}}","variables":{}}
+   JSON
+   gh api graphql --input /tmp/check.json --jq '.data.repository.issue.subIssues.nodes[].number'
+   ```
 7. **Signal the outcome** (see Rules): end your final output with
    `AGENT_OUTCOME: {"outcome": "split", "issues": [<story numbers>]}`.
 
