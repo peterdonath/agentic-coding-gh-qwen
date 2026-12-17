@@ -52,6 +52,12 @@ class Worker:
         if not self._claim(issue, stage):
             return
 
+        if stage == "deploy":
+            # The merge closed the issue. Put it back into flight for the
+            # duration of the deployment, then close it again on success — an
+            # issue still open once the deploy stage has run is the signal
+            # that the deployment needs attention.
+            self.gh.reopen_issue(issue)
         self._set_issue_in_progress(issue)
 
         # Workspace hygiene belongs to the pipeline's first stage: every pass
@@ -62,7 +68,13 @@ class Worker:
             sync_workspace(self.workspace_dir)
 
         st = self.state.issue_state(self.repo.repo, issue)
-        run_id = self.state.start_run(self.repo.repo, issue, stage)
+        # The same 1-based round the reviewer prompt announces, persisted on
+        # the run so the dashboard can report which round a finished run
+        # belonged to rather than whatever the counter reads now.
+        review_round = st.review_round + 1 if stage == "reviewer" else None
+        run_id = self.state.start_run(
+            self.repo.repo, issue, stage, review_round=review_round
+        )
         log.info("%s#%s: running stage %s (run %s)", self.repo.repo, issue, stage, run_id)
 
         outcome, run_metrics, log_path, timed_out = self._run_agent(issue, stage, st, run_id)
@@ -315,6 +327,10 @@ class Worker:
             self._after_review(issue, outcome, st)
         elif stage == "deploy":
             self.state.save_issue_state(st)
+            # Close before dropping the claim: if the close fails the claim
+            # survives and reconciliation re-queues the deploy, whereas a
+            # removed claim would leave an open issue nothing ever picks up.
+            self.gh.close_issue(issue)
             self.gh.remove_label(issue, in_progress)
             log.info("issue #%s: pipeline complete", issue)
 

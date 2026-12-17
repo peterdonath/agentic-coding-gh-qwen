@@ -128,6 +128,10 @@ class GitHub:
             return
         self._request("PATCH", self._repo_url(f"/issues/{issue}"), json={"state": "closed"})
 
+    def reopen_issue(self, issue: int) -> None:
+        """Idempotent: PATCHing an open issue back to open changes nothing."""
+        self._request("PATCH", self._repo_url(f"/issues/{issue}"), json={"state": "open"})
+
     # -- pull requests ---------------------------------------------------
 
     def list_open_prs(self) -> list[dict]:

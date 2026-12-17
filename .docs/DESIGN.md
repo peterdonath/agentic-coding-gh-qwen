@@ -269,6 +269,13 @@ Controlled by the `issue_status` config flag (default `true`). The update is
 and the pipeline continues. Status names are a fixed GitHub enum, so they
 are not configurable.
 
+Setting a status also flips the issue's open/closed `state`: patching
+`In progress` onto a closed issue **reopens** it. The deploy stage relies on
+this — it reopens the issue the merge closed so the deployment reads as work
+in flight, and closes it again once the deploy succeeds. An issue still open
+after the deploy stage has run is therefore the signal that the deployment
+failed and needs a human.
+
 ## Status dashboard
 
 A **separate read-only process** (`agent-dashboard`, FastAPI/uvicorn) on the
@@ -279,8 +286,10 @@ GitHub access and needs no token**.
 
 - **Endpoints**:
   - `GET /` — single-page status UI (vanilla JS, no build step);
-  - `GET /api/status` — active runs (joined with per-issue review-round /
-    retry counters) + the last 50 finished runs;
+  - `GET /api/status` — active runs (joined with the live per-issue retry
+    counter) + the last 50 finished runs. The review round is recorded on the
+    run row itself, 1-based and only for reviewer runs, so a finished run
+    keeps the round it actually ran in;
   - `GET /api/runs/{id}/stream` — **Server-Sent Events** tail of the run's
     JSONL log: replays the last 300 lines as backlog, then follows the file
     until the run leaves `running` (checked in the state db) and sends a

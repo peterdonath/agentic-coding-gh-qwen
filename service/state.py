@@ -20,6 +20,7 @@ CREATE TABLE IF NOT EXISTS runs (
     stage TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'running',
     pr_number INTEGER,
+    review_round INTEGER,
     log_path TEXT,
     started_at REAL NOT NULL,
     finished_at REAL
@@ -55,6 +56,7 @@ class State:
         self.db.row_factory = sqlite3.Row
         self._migrate()
         self.db.executescript(SCHEMA)
+        self._add_missing_run_columns()
         self.db.commit()
 
     def _migrate(self) -> None:
@@ -68,6 +70,14 @@ class State:
         if "repo" not in cols:
             log.warning("state.db predates multi-repo support; recreating tables")
             self.db.executescript("DROP TABLE IF EXISTS issue_state; DROP TABLE IF EXISTS runs;")
+
+    def _add_missing_run_columns(self) -> None:
+        """ALTER in columns added to SCHEMA after the runs table first shipped;
+        CREATE TABLE IF NOT EXISTS never touches an existing table."""
+        cols = {r[1] for r in self.db.execute("PRAGMA table_info(runs)")}
+        if "review_round" not in cols:
+            log.info("adding runs.review_round column")
+            self.db.execute("ALTER TABLE runs ADD COLUMN review_round INTEGER")
 
     def close(self) -> None:
         self.db.close()
@@ -105,10 +115,13 @@ class State:
 
     # -- runs ----------------------------------------------------------
 
-    def start_run(self, repo: str, issue: int, stage: str) -> int:
+    def start_run(
+        self, repo: str, issue: int, stage: str, *, review_round: int | None = None
+    ) -> int:
         cur = self.db.execute(
-            "INSERT INTO runs (repo, issue, stage, started_at) VALUES (?, ?, ?, ?)",
-            (repo, issue, stage, time.time()),
+            "INSERT INTO runs (repo, issue, stage, review_round, started_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (repo, issue, stage, review_round, time.time()),
         )
         self.db.commit()
         return cur.lastrowid
