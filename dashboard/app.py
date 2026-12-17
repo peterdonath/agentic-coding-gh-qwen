@@ -39,6 +39,7 @@ def _run_row(row: sqlite3.Row) -> dict:
         "stage": row["stage"],
         "status": row["status"],
         "pr_number": row["pr_number"],
+        "review_round": row["review_round"],
         "log_path": row["log_path"],
         "started_at": row["started_at"],
         "finished_at": row["finished_at"],
@@ -123,12 +124,13 @@ def create_app(cfg: Config) -> FastAPI:
                 "SELECT * FROM runs WHERE status = 'running' ORDER BY started_at"
             ):
                 run = _run_row(row)
+                # Retries are a live per-issue counter; the review round is
+                # the one recorded on the run itself (see _run_row).
                 counter = con.execute(
-                    "SELECT review_round, retries FROM issue_state WHERE repo = ? AND issue = ?",
+                    "SELECT retries FROM issue_state WHERE repo = ? AND issue = ?",
                     (run["repo"], run["issue"]),
                 ).fetchone()
                 if counter is not None:
-                    run["review_round"] = counter["review_round"]
                     run["retries"] = counter["retries"]
                 active.append(run)
             recent = [

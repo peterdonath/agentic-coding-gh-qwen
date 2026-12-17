@@ -107,6 +107,9 @@ const issueLink = (r) =>
   '<a href="https://github.com/' + esc(r.repo) + '/issues/' + r.issue +
   '" target="_blank" rel="noopener" style="color:var(--accent)">' + esc(r.repo) + "#" + r.issue + "</a>";
 
+// Only reviewer runs carry a round; every other stage has none.
+const roundCell = (r) => (r.review_round ? String(r.review_round) : "—");
+
 const viewBtn = (r) =>
   '<button class="stream" onclick="openStream(' + r.id + ', this.dataset.title)" data-title="' +
   esc(r.repo) + "#" + r.issue + " · " + esc(r.stage) + '">view ▸</button>';
@@ -128,7 +131,7 @@ async function refresh() {
     ["issue", issueLink],
     ["stage", (r) => esc(r.stage)],
     ["status", (r) => '<span class="badge ' + esc(r.status) + '">' + esc(r.status) + "</span>"],
-    ["review round", (r) => (r.review_round !== undefined ? r.review_round : "—")],
+    ["review round", roundCell],
     ["retries", (r) => (r.retries !== undefined ? r.retries : "—")],
     ["started", (r) => fmtAgo(r.started_at) + " ago"],
     ["", viewBtn],
@@ -139,6 +142,7 @@ async function refresh() {
     ["stage", (r) => esc(r.stage)],
     ["status", (r) => '<span class="badge ' + esc(r.status) + '">' + esc(r.status) + "</span>"],
     ["PR", (r) => (r.pr_number ? "#" + r.pr_number : "—")],
+    ["review round", roundCell],
     ["started", (r) => fmtAgo(r.started_at) + " ago"],
     ["duration", (r) =>
       r.started_at && r.finished_at ? Math.round(r.finished_at - r.started_at) + " s" : "—"],
