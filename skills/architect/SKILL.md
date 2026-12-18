@@ -62,16 +62,24 @@ When you do decompose:
    - `Part of #<story-number>` near the top;
    - the relevant slice of your design (copied, not just referenced);
    - a clear definition of done.
-2. **Link the subtasks to the story** as native sub-issues when the API
-   allows:
+2. **Link each subtask to the story as you create it** — one at a time, not as
+   a tidy-up at the end. Link it:
 
    ```bash
-   STORY_ID=$(gh api repos/{owner}/{repo}/issues/<story-number> --jq .node_id)
+   SUBTASK_ID=$(gh api repos/{owner}/{repo}/issues/<subtask-number> --jq .id)
+   printf '{"sub_issue_id": %s}\n' "$SUBTASK_ID" > /tmp/sub-issue.json
    gh api repos/{owner}/{repo}/issues/<story-number>/sub_issues \
-     -X POST -f sub_issue_id="$SUBTASK_NODE_ID"
+     -X POST --input /tmp/sub-issue.json
    ```
 
-   Fall back to cross-references in both directions if unavailable.
+   `sub_issue_id` must be the issue's **global integer `id`** — not the GraphQL
+   `node_id`, and not the issue `number` — and it has to reach the API as a
+   JSON *number*: `-f sub_issue_id=<id>` sends a string and is rejected with
+   `422 ... is not of type "integer"`. A 422 reporting a *duplicate sub-issue*
+   means the link is already in place, which is fine.
+
+   Fall back to cross-references in both directions if unavailable, and say in
+   your plan which form the subtasks are linked by.
 3. **Add no `agent:*` labels to the subtasks.** The story remains the
    pipeline unit; the developer implements the subtasks in order as part of
    the story's work and closes each subtask issue when it is done.
