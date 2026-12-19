@@ -57,10 +57,16 @@ comment and waiting for the user to answer and restore the trigger label.
   `agent:*` labels). The story remains the pipeline unit; the developer
   implements the subtasks in order and closes each as its work lands.
 - **PO split (epic)**: the PO decomposes the epic into story issues (created
-  via `gh issue create`, linked as native sub-issues, no `agent:*` labels —
-  the user triages stories into the pipeline), then removes the epic's
-  pipeline labels. The epic itself never travels the pipeline; it stays open
-  until all its stories are closed, then a human closes it.
+  via `gh issue create`, no `agent:*` labels — the user triages stories into
+  the pipeline), reports their numbers in `AGENT_OUTCOME`, and removes the
+  epic's pipeline labels. **The service then makes each story a native
+  sub-issue of the epic** (`GitHub.link_sub_issue`, idempotent). The links are
+  deliberately not left to the agent: two PO runs signalled `split` without
+  linking a single story, and an unlinked epic shows no progress and cannot be
+  told apart from one that was never split. A link failure is logged, not
+  escalated — re-running the PO stage would duplicate the stories. The epic
+  itself never travels the pipeline; it stays open until all its stories are
+  closed, then a human closes it.
 - **Developer done** → PR opened, `agent:reviewer`.
 - **Reviewer approved** → service removes `agent:reviewer_in_progress`
   (before the merge, so the claim label can never outlive the run; restored

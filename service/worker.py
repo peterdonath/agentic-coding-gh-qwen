@@ -274,6 +274,7 @@ class Worker:
             kind=kind,
             pr=data.get("pr"),
             detail=str(data.get("detail", ""))[:500],
+            issues=_as_issue_numbers(data.get("issues")),
         )
 
     # -- exit transitions ------------------------------------------------------
@@ -299,6 +300,12 @@ class Worker:
         st.retries = 0
 
         if outcome.kind == "split":
+            # The service makes the parent-child links itself, from the story
+            # numbers the agent reported. An earlier design left the linking to
+            # the PO stage, which signalled two splits without linking a single
+            # story — and an unlinked epic shows no progress and cannot be told
+            # apart from one that was never split.
+            self._link_split_stories(issue, outcome.issues)
             # Epic split into story issues: clear pipeline labels so the epic
             # leaves the queue. It stays open until all stories are closed.
             self.state.save_issue_state(st)
@@ -333,6 +340,27 @@ class Worker:
             self.gh.close_issue(issue)
             self.gh.remove_label(issue, in_progress)
             log.info("issue #%s: pipeline complete", issue)
+
+    def _link_split_stories(self, epic: int, story_numbers: list[int]) -> None:
+        """Best-effort: make each reported story a native sub-issue of `epic`.
+
+        A link failure does not escalate. Re-running the PO stage would create
+        a second set of story issues, which is worse than an epic whose links
+        are missing and logged.
+        """
+        if not story_numbers:
+            log.warning(
+                "issue #%s: split outcome named no story issues; the epic will "
+                "have no sub-issue links",
+                epic,
+            )
+            return
+        for number in story_numbers:
+            try:
+                self.gh.link_sub_issue(epic, number)
+                log.info("issue #%s: linked story #%s as a sub-issue", epic, number)
+            except RuntimeError as exc:
+                log.error("issue #%s: could not link story #%s: %s", epic, number, exc)
 
     def _after_review(self, issue: int, outcome: stages.Outcome, st: IssueState) -> None:
         in_progress = stages.IN_PROGRESS["reviewer"]
@@ -389,3 +417,20 @@ class Worker:
             f"Re-label the issue to resume (e.g. the stage's trigger label).",
         )
         self.gh.add_label(issue, stages.HUMAN_REVIEW)
+
+
+def _as_issue_numbers(value: object) -> list[int]:
+    """Coerce an AGENT_OUTCOME 'issues' list to issue numbers.
+
+    Agent output is untrusted, so numbers may arrive as strings or junk; keep
+    whatever is numeric and drop the rest rather than losing the whole list.
+    """
+    if not isinstance(value, list):
+        return []
+    numbers: list[int] = []
+    for item in value:
+        try:
+            numbers.append(int(item))
+        except (TypeError, ValueError):
+            log.warning("ignoring non-numeric issue number in AGENT_OUTCOME: %r", item)
+    return numbers

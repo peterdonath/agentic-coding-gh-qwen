@@ -116,13 +116,18 @@ first; split only once the requirements are settled.
 
    The epic must not travel through the pipeline itself; it stays open until
    all its stories are closed, then a human closes it.
-6. **Verify before you signal.** The service takes your outcome on trust and
-   checks nothing, so an unverified split silently leaves the epic
-   disconnected from its stories — and the epic then stays open forever with
-   no way to see what it contained. Read the state back and confirm all of:
-   the epic lists every story, each story body carries
-   `Part of #<epic-number>` and the "must not close the parent epic" line, and
-   the summary comment exists. Fix anything missing before moving on.
+6. **Verify before you signal.** Read the state back and confirm each story
+   body carries `Part of #<epic-number>` and the "must not close the parent
+   epic" line, and that the summary comment exists. Fix anything missing before
+   moving on — the epic stays open for as long as its stories take, and nothing
+   downstream will revisit a thin or unanchored story body.
+
+   The **links** are the one exception: the orchestrator creates them itself
+   from the story numbers you report, once you have signalled. Linking as you go
+   in step 2 is still fine and makes the epic correct even if the run is killed,
+   but a missing link at this point is not yours to chase — what *is* yours is
+   reporting accurate story numbers, since those are the only thing the
+   orchestrator has to link with.
 
    ```bash
    cat > /tmp/check.json <<JSON
