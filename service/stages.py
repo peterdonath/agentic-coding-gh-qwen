@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 # Labels that make the service pick up an issue, mapped to the stage they trigger.
 TRIGGER_TO_STAGE = {
@@ -56,3 +56,6 @@ class Outcome:
     kind: str = "unknown"  # one of OUTCOME_KINDS, or 'unknown' when unparseable
     pr: int | None = None
     detail: str = ""
+    # Story issue numbers a 'split' outcome created. The service links them to
+    # the epic itself rather than trusting the agent to do it.
+    issues: list[int] = field(default_factory=list)

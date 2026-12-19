@@ -132,6 +132,31 @@ class GitHub:
         """Idempotent: PATCHing an open issue back to open changes nothing."""
         self._request("PATCH", self._repo_url(f"/issues/{issue}"), json={"state": "open"})
 
+    def link_sub_issue(self, parent: int, child: int) -> None:
+        """Make `child` a native sub-issue of `parent`. Idempotent.
+
+        `sub_issue_id` must be the child's global integer `id` sent as a JSON
+        number. Two near-misses are rejected with 422: the GraphQL `node_id`
+        string, and an integer passed as a string — so the id is fetched and
+        passed through `json=`, never interpolated into a form field.
+        """
+        child_id = self.get_issue(child).get("id")
+        if child_id is None:
+            raise RuntimeError(f"issue #{child} reported no id")
+        try:
+            self._request(
+                "POST",
+                self._repo_url(f"/issues/{parent}/sub_issues"),
+                json={"sub_issue_id": child_id},
+            )
+        except RuntimeError as exc:
+            # An issue may have only one parent, so a link that already exists
+            # is the idempotent success case rather than a failure.
+            if "duplicate" in str(exc).lower() or "one parent" in str(exc).lower():
+                log.info("issue #%s is already a sub-issue of #%s", child, parent)
+                return
+            raise
+
     # -- pull requests ---------------------------------------------------
 
     def list_open_prs(self) -> list[dict]:
