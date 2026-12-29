@@ -12,10 +12,11 @@ every `assistant` message (`message.model`), and tool calls are counted from
 in the old `stats` shape. The parser handles both shapes.
 
 opencode (`run --format json`) has no aggregate result event: `text` events
-carry streaming message deltas, `tool_use` events carry tool calls with their
-final state, `step_finish` events carry per-step token counts, and `error`
-events surface failures (e.g. an unavailable model). Tokens are summed across
-steps and wall time is derived from event timestamps.
+carry complete assistant-text parts (opencode emits each part whole, not as
+streaming deltas), `tool_use` events carry tool calls with their final state,
+`step_finish` events carry per-step token counts, and `error` events surface
+failures (e.g. an unavailable model). Tokens are summed across steps and wall
+time is derived from event timestamps.
 """
 
 from __future__ import annotations
@@ -107,7 +108,9 @@ def parse_opencode_output(output: str) -> tuple[str, RunMetrics | None]:
     Returns (text_to_scan_for_the_outcome_marker, metrics_or_None). Event
     shapes (opencode v2.x):
 
-    - `text`: streaming assistant-text delta in `part.text`
+    - `text`: a complete assistant-text part in `part.text` — opencode emits
+      each part whole (one event per message part, `part.messageID` naming
+      the message), not as streaming deltas
     - `tool_use`: one tool call in `part` (`part.tool`, `part.state.status`,
       `part.state.input`)
     - `step_finish`: per-step usage in `part.tokens` and `part.cost`
@@ -149,17 +152,26 @@ def parse_opencode_output(output: str) -> tuple[str, RunMetrics | None]:
         if ev_type == "text":
             texts.append(str(part.get("text") or ""))
         elif ev_type == "tool_use":
-            # One event per tool call; a call that fails mid-run still lands
-            # here with state.status "error".
+            # One event per tool call. state.status "error" covers tool-level
+            # failures, but a shell command that exits non-zero still reports
+            # the tool "completed" — the exit code is nested in
+            # state.metadata.metadata.exit. Count both as failures so the
+            # metrics comment doesn't read "0 failed" over failing commands.
             tool_calls += 1
             state = part.get("state") if isinstance(part.get("state"), dict) else {}
-            if state.get("status") == "error":
+            exit_code = _tool_exit_code(state)
+            if state.get("status") == "error" or (exit_code is not None and exit_code != 0):
                 tool_calls_fail += 1
         elif ev_type == "step_finish":
             steps += 1
             toks = part.get("tokens") if isinstance(part.get("tokens"), dict) else {}
             cache = toks.get("cache") if isinstance(toks.get("cache"), dict) else {}
-            tokens_in += int(toks.get("input") or 0)
+            # opencode's `input` counts only uncached prompt tokens, unlike
+            # qwen's usage.input_tokens, which includes cache reads. Add the
+            # cache reads so "Input tokens" reports the true prompt size in
+            # both harnesses; the cached count stays as a separate row (a
+            # subset of the total).
+            tokens_in += int(toks.get("input") or 0) + int(cache.get("read") or 0)
             tokens_out += int(toks.get("output") or 0)
             reasoning_tokens += int(toks.get("reasoning") or 0)
             cached_tokens += int(cache.get("read") or 0)
@@ -185,12 +197,28 @@ def parse_opencode_output(output: str) -> tuple[str, RunMetrics | None]:
         subtype=error_type,
         error_message=error_message,
     )
-    return "".join(texts), metrics
+    # Parts arrive complete and each `text` event is a separate message, so
+    # join with newlines (as the qwen parser does); joining with "" would
+    # glue distinct messages together.
+    return "\n".join(texts), metrics
 
 
 def _add_name(names: list[str], name: object) -> None:
     if isinstance(name, str) and name and name not in names:
         names.append(name)
+
+
+def _tool_exit_code(state: dict) -> int | None:
+    """A tool call's exit code when the harness reports one, else None.
+
+    opencode's shell tools nest it as `state.metadata.metadata.exit`; a
+    non-zero exit means the command failed even though the tool itself
+    reports status "completed".
+    """
+    meta = state.get("metadata") if isinstance(state.get("metadata"), dict) else {}
+    inner = meta.get("metadata") if isinstance(meta.get("metadata"), dict) else {}
+    code = inner.get("exit")
+    return code if isinstance(code, int) else None
 
 
 def _parse_events(output: str) -> list | None:

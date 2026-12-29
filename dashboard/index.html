@@ -172,8 +172,10 @@ function renderLine(line) {
   } else if (ev.type === "system") {
     raw(out, "[" + (ev.subtype || "system") + "]");
   } else if (ev.type === "text") {
-    // opencode: streaming text deltas — append to the running text block.
-    textDelta(out, (ev.part || {}).text || "");
+    // opencode: a complete text part — append to the running block for its
+    // message (every part carries part.messageID).
+    const p = ev.part || {};
+    textDelta(out, p.text || "", p.messageID || "");
   } else if (ev.type === "tool_use") {
     // opencode: one tool call with its final state (input, status).
     const p = ev.part || {};
@@ -206,13 +208,15 @@ function text(out, s) {
   div.textContent = s;
   out.appendChild(div);
 }
-function textDelta(out, s) {
-  // Streaming deltas: keep appending to the last plain-text div so chunks
-  // coalesce into one paragraph instead of one line per delta.
+function textDelta(out, s, messageID) {
+  // opencode emits each text part complete; keep appending to the last
+  // plain-text div only while it belongs to the same message, so distinct
+  // messages never merge (and deltas within one message still coalesce).
   if (!s) return;
   let div = out.lastChild;
-  if (!div || div.className) {
+  if (!div || div.className || div.dataset.msg !== messageID) {
     div = document.createElement("div");
+    div.dataset.msg = messageID || "";
     out.appendChild(div);
   }
   div.textContent += s;

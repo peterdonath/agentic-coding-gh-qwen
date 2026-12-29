@@ -315,7 +315,7 @@ GitHub access and needs no token**.
     until the run leaves `running` (checked in the state db) and sends a
     `done` event. Heartbeat comments keep the connection alive.
 - The frontend renders the stream-json events client-side (assistant text,
-  tool calls, final result for qwen; text deltas, tool calls, per-step
+  tool calls, final result for qwen; text parts, tool calls, per-step
   token usage for opencode) instead of raw JSONL.
 - **Enablers in the service**: `state.db` is opened in WAL mode, and the
   worker records the run's `log_path` at start (not only at finish) so a

@@ -162,10 +162,14 @@ class Worker:
         # Fall back to the raw output when the harness produced no JSON events
         # (e.g. an auth/startup error printed as plain text).
         outcome = self._parse_outcome(text or output)
-        if outcome.kind == "unknown" and run_metrics is not None and run_metrics.error_message:
+        if outcome.kind == "unknown" and run_metrics is not None:
             # The harness reported a structured error (e.g. an unavailable
             # model); surface it instead of a bare "unknown" retry reason.
-            outcome = stages.Outcome(kind="failed", detail=run_metrics.error_message[:500])
+            # The parser sets subtype even when the error event carried no
+            # message, so fall back to it.
+            detail = run_metrics.error_message or run_metrics.subtype
+            if detail:
+                outcome = stages.Outcome(kind="failed", detail=detail[:500])
         return outcome, run_metrics, log_path, timed_out
 
     def _post_metrics(self, issue: int, stage: str, outcome: stages.Outcome, run_metrics) -> None:
