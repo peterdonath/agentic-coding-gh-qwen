@@ -171,6 +171,30 @@ function renderLine(line) {
     out.lastChild.className = ev.is_error ? "err" : "result";
   } else if (ev.type === "system") {
     raw(out, "[" + (ev.subtype || "system") + "]");
+  } else if (ev.type === "text") {
+    // opencode: streaming text deltas — append to the running text block.
+    textDelta(out, (ev.part || {}).text || "");
+  } else if (ev.type === "tool_use") {
+    // opencode: one tool call with its final state (input, status).
+    const p = ev.part || {};
+    const st = p.state || {};
+    tool(out, p.tool || "?", { input: st.input }, st.status === "error");
+  } else if (ev.type === "step_finish") {
+    // opencode: per-step token usage.
+    const p = ev.part || {};
+    const t = p.tokens || {};
+    raw(out, "· step " + (p.reason || "?") + " — tokens in " +
+      (t.input || 0) + " / out " + (t.output || 0) +
+      ((t.reasoning) ? " / reasoning " + t.reasoning : ""));
+  } else if (ev.type === "error") {
+    // opencode: structured run failure (e.g. provider.no-route).
+    const e = ev.error || {};
+    const div = document.createElement("div");
+    div.className = "err";
+    div.textContent = "✗ " + (e.type || "error") + ": " + (e.message || "");
+    out.appendChild(div);
+  } else if (ev.type === "step_start") {
+    // opencode: noise between steps; render nothing.
   } else {
     raw(out, line);
   }
@@ -182,12 +206,23 @@ function text(out, s) {
   div.textContent = s;
   out.appendChild(div);
 }
-function tool(out, name, block) {
+function textDelta(out, s) {
+  // Streaming deltas: keep appending to the last plain-text div so chunks
+  // coalesce into one paragraph instead of one line per delta.
+  if (!s) return;
+  let div = out.lastChild;
+  if (!div || div.className) {
+    div = document.createElement("div");
+    out.appendChild(div);
+  }
+  div.textContent += s;
+}
+function tool(out, name, block, isError) {
   const div = document.createElement("div");
-  div.className = "tool";
+  div.className = isError ? "err" : "tool";
   let args = block.input || block.arguments || {};
   const brief = typeof args === "string" ? args : JSON.stringify(args);
-  div.textContent = "⚙ " + name + (brief ? "  " + brief.slice(0, 300) : "");
+  div.textContent = (isError ? "✗ " : "⚙ ") + name + (brief ? "  " + brief.slice(0, 300) : "");
   out.appendChild(div);
 }
 function raw(out, s) {

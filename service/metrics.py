@@ -1,15 +1,21 @@
-"""Parse qwen stream-json events and render per-run metrics comments.
+"""Parse agent stream output and render per-run metrics comments.
 
-qwen is invoked with `-o stream-json`: one JSON event per line, ending with a
-`result` event that carries usage, tool-call stats, and timings. The metrics
-comment posted to the issue is rendered from the parsed events — agents cannot
-know their own token counts, so the service reports them.
+Each harness runs headless with newline-delimited JSON events on stdout, and
+the metrics comment posted to the issue is rendered from the parsed events —
+agents cannot know their own token counts, so the service reports them.
 
-Note: qwen 0.30.x dropped the `stats` field from the result event. The model
-name then rides on the `system` init event and every `assistant` message
-(`message.model`), and tool calls are counted from `tool_use` / `tool_result`
-blocks in the stream. Reasoning tokens only exist in the old `stats` shape.
-The parser handles both shapes.
+qwen (`-o stream-json`) ends with a `result` event that carries usage,
+tool-call stats, and timings. Note: qwen 0.30.x dropped the `stats` field from
+the result event. The model name then rides on the `system` init event and
+every `assistant` message (`message.model`), and tool calls are counted from
+`tool_use` / `tool_result` blocks in the stream. Reasoning tokens only exist
+in the old `stats` shape. The parser handles both shapes.
+
+opencode (`run --format json`) has no aggregate result event: `text` events
+carry streaming message deltas, `tool_use` events carry tool calls with their
+final state, `step_finish` events carry per-step token counts, and `error`
+events surface failures (e.g. an unavailable model). Tokens are summed across
+steps and wall time is derived from event timestamps.
 """
 
 from __future__ import annotations
@@ -36,9 +42,13 @@ class RunMetrics:
     duration_api_ms: int = 0
     is_error: bool = False
     subtype: str = ""
+    # Harness-reported failure (e.g. an opencode `error` event); not part of
+    # the metrics comment, but used to give the retry/escalation path a
+    # concrete reason when the agent never emitted an outcome marker.
+    error_message: str = ""
 
 
-def parse_run_output(output: str) -> tuple[str, RunMetrics | None]:
+def parse_qwen_output(output: str) -> tuple[str, RunMetrics | None]:
     """Parse qwen's stream-json output.
 
     Returns (text_to_scan_for_the_outcome_marker, metrics_or_None). Falls
@@ -89,6 +99,93 @@ def parse_run_output(output: str) -> tuple[str, RunMetrics | None]:
     return "\n".join(texts), _metrics_from_result(
         result, model_names, tool_calls, tool_calls_fail
     )
+
+
+def parse_opencode_output(output: str) -> tuple[str, RunMetrics | None]:
+    """Parse opencode's `run --format json` event stream.
+
+    Returns (text_to_scan_for_the_outcome_marker, metrics_or_None). Event
+    shapes (opencode v2.x):
+
+    - `text`: streaming assistant-text delta in `part.text`
+    - `tool_use`: one tool call in `part` (`part.tool`, `part.state.status`,
+      `part.state.input`)
+    - `step_finish`: per-step usage in `part.tokens` and `part.cost`
+    - `error`: failure in `error.type` / `error.message`
+
+    There is no aggregate result event, so tokens are summed across steps,
+    turns are counted as steps, and wall time spans the event timestamps.
+    The event stream carries no model name; the worker falls back to the
+    configured model for the metrics comment.
+    """
+    events = _parse_events(output)
+    if events is None:
+        return "", None
+
+    texts: list[str] = []
+    tool_calls = 0
+    tool_calls_fail = 0
+    tokens_in = 0
+    tokens_out = 0
+    reasoning_tokens = 0
+    cached_tokens = 0
+    steps = 0
+    first_ts = 0
+    last_ts = 0
+    error_type = ""
+    error_message = ""
+
+    for ev in events:
+        if not isinstance(ev, dict):
+            continue
+        ev_type = ev.get("type")
+        part = ev.get("part") if isinstance(ev.get("part"), dict) else {}
+        ts = ev.get("timestamp")
+        if isinstance(ts, (int, float)):
+            if not first_ts:
+                first_ts = ts
+            last_ts = ts
+
+        if ev_type == "text":
+            texts.append(str(part.get("text") or ""))
+        elif ev_type == "tool_use":
+            # One event per tool call; a call that fails mid-run still lands
+            # here with state.status "error".
+            tool_calls += 1
+            state = part.get("state") if isinstance(part.get("state"), dict) else {}
+            if state.get("status") == "error":
+                tool_calls_fail += 1
+        elif ev_type == "step_finish":
+            steps += 1
+            toks = part.get("tokens") if isinstance(part.get("tokens"), dict) else {}
+            cache = toks.get("cache") if isinstance(toks.get("cache"), dict) else {}
+            tokens_in += int(toks.get("input") or 0)
+            tokens_out += int(toks.get("output") or 0)
+            reasoning_tokens += int(toks.get("reasoning") or 0)
+            cached_tokens += int(cache.get("read") or 0)
+        elif ev_type == "error":
+            err = ev.get("error") if isinstance(ev.get("error"), dict) else {}
+            error_type = str(err.get("type") or "")
+            error_message = str(err.get("message") or "")
+
+    duration_ms = max(0, int(last_ts - first_ts)) if last_ts > first_ts else 0
+    metrics = RunMetrics(
+        model=None,
+        input_tokens=tokens_in,
+        output_tokens=tokens_out,
+        cached_tokens=cached_tokens,
+        reasoning_tokens=reasoning_tokens,
+        tool_calls=tool_calls,
+        tool_calls_ok=tool_calls - tool_calls_fail,
+        tool_calls_fail=tool_calls_fail,
+        turns=steps,
+        duration_ms=duration_ms,
+        duration_api_ms=0,  # no separate API-time figure in the event stream
+        is_error=bool(error_message or error_type),
+        subtype=error_type,
+        error_message=error_message,
+    )
+    return "".join(texts), metrics
 
 
 def _add_name(names: list[str], name: object) -> None:
@@ -184,6 +281,8 @@ def render_metrics_comment(
         f"| Tool calls | {m.tool_calls} ({m.tool_calls_ok} ok, {m.tool_calls_fail} failed) |",
         f"| Turns | {m.turns} |",
         f"| Wall time | {m.duration_ms / 1000:.1f} s |",
-        f"| API time | {m.duration_api_ms / 1000:.1f} s |",
     ]
+    if m.duration_api_ms:
+        # opencode's event stream has no separate API-time figure.
+        lines.append(f"| API time | {m.duration_api_ms / 1000:.1f} s |")
     return "\n".join(lines)

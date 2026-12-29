@@ -10,6 +10,9 @@ import yaml
 
 STAGES = ("po", "architect", "developer", "reviewer", "deploy")
 
+# Agent harnesses that can execute the stages (see service/harness.py).
+HARNESSES = ("qwen", "opencode")
+
 
 @dataclass
 class AgentConfig:
@@ -50,7 +53,9 @@ class Config:
     max_retries: int = 2
     max_review_rounds: int = 3
     agent_timeout_seconds: int = 3600
+    harness: str = "qwen"           # agent CLI that executes the stages
     qwen_bin: str = "qwen"
+    opencode_bin: str = "opencode"
     state_db: str = "state.db"
     runs_dir: str = "runs"
     token_env: str = "GH_TOKEN"
@@ -166,4 +171,8 @@ def load(path: str | Path) -> Config:
         raise ValueError("config: max_review_rounds must be >= 1")
     if cfg.poll_interval_seconds < 10:
         raise ValueError("config: poll_interval_seconds must be >= 10")
+    if cfg.harness not in HARNESSES:
+        raise ValueError(
+            f"config: harness must be one of {HARNESSES} (got {cfg.harness!r})"
+        )
     return cfg

@@ -1,4 +1,4 @@
-"""Worker: claim (label swap), headless qwen run, exit transitions."""
+"""Worker: claim (label swap), headless agent run, exit transitions."""
 
 from __future__ import annotations
 
@@ -15,7 +15,8 @@ from pathlib import Path
 from . import stages
 from .config import Config, RepoConfig
 from .github import GitHub
-from .metrics import parse_run_output, render_metrics_comment
+from .harness import get_harness
+from .metrics import render_metrics_comment
 from .state import IssueState, State
 from .workspace import sync_workspace
 
@@ -133,17 +134,17 @@ class Worker:
     ) -> tuple[stages.Outcome, "object | None", Path, bool]:
         agent_cfg = self.cfg.agent_config(stage)
         prompt = self._build_prompt(issue, stage, st)
-        # stream-json: live JSONL events on stdout, final 'result' event
-        # carries usage/stats for the metrics comment (service/metrics.py).
-        cmd = [self.cfg.qwen_bin, "-y", "-o", "stream-json", "-p", prompt]
-        if agent_cfg.model:
-            cmd[1:1] = ["-m", agent_cfg.model]
-        # TODO: pass reasoning_effort once the flag for the installed qwen
+        harness = get_harness(self.cfg)
+        # Each harness runs headless with auto-approval and streams
+        # newline-delimited JSON events on stdout; the final events carry
+        # usage/stats for the metrics comment (service/metrics.py).
+        cmd = harness.build_cmd(self.cfg, agent_cfg, prompt)
+        # TODO: pass reasoning_effort once the flag for the installed harness
         # version is confirmed; warn instead of silently dropping it.
         if agent_cfg.reasoning_effort:
             log.warning(
-                "stage %s: reasoning_effort=%s configured but not yet passed to qwen",
-                stage, agent_cfg.reasoning_effort,
+                "stage %s: reasoning_effort=%s configured but not yet passed to the %s CLI",
+                stage, agent_cfg.reasoning_effort, harness.name,
             )
 
         ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -153,10 +154,18 @@ class Worker:
         log.info("%s#%s: launching: %s", self.repo.repo, issue, " ".join(cmd[:3]) + " ...")
 
         output, timed_out = self._spawn(cmd, log_path)
-        text, run_metrics = parse_run_output(output)
-        # Fall back to the raw output when qwen produced no JSON events
+        text, run_metrics = harness.parse_output(output)
+        if run_metrics is not None and not run_metrics.model and agent_cfg.model:
+            # The opencode event stream carries no model name; the configured
+            # model is the best available answer for the metrics comment.
+            run_metrics.model = agent_cfg.model
+        # Fall back to the raw output when the harness produced no JSON events
         # (e.g. an auth/startup error printed as plain text).
         outcome = self._parse_outcome(text or output)
+        if outcome.kind == "unknown" and run_metrics is not None and run_metrics.error_message:
+            # The harness reported a structured error (e.g. an unavailable
+            # model); surface it instead of a bare "unknown" retry reason.
+            outcome = stages.Outcome(kind="failed", detail=run_metrics.error_message[:500])
         return outcome, run_metrics, log_path, timed_out
 
     def _post_metrics(self, issue: int, stage: str, outcome: stages.Outcome, run_metrics) -> None:
