@@ -177,10 +177,17 @@ function renderLine(line) {
     const p = ev.part || {};
     textDelta(out, p.text || "", p.messageID || "");
   } else if (ev.type === "tool_use") {
-    // opencode: one tool call with its final state (input, status).
+    // opencode: one tool call with its final state (input, status). A shell
+    // command that exits non-zero still reports the tool "completed" — the
+    // exit code is nested in state.metadata.metadata.exit — so count that as
+    // an error too, matching the metrics parser (service/metrics.py).
     const p = ev.part || {};
     const st = p.state || {};
-    tool(out, p.tool || "?", { input: st.input }, st.status === "error");
+    const meta = st.metadata || {};
+    const inner = meta.metadata || {};
+    const exit = inner.exit;
+    tool(out, p.tool || "?", { input: st.input },
+         st.status === "error" || (typeof exit === "number" && exit !== 0));
   } else if (ev.type === "step_finish") {
     // opencode: per-step token usage.
     const p = ev.part || {};

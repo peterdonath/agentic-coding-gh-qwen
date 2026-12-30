@@ -162,11 +162,15 @@ class Worker:
         # Fall back to the raw output when the harness produced no JSON events
         # (e.g. an auth/startup error printed as plain text).
         outcome = self._parse_outcome(text or output)
-        if outcome.kind == "unknown" and run_metrics is not None:
+        if outcome.kind == "unknown" and run_metrics is not None and run_metrics.is_error:
             # The harness reported a structured error (e.g. an unavailable
             # model); surface it instead of a bare "unknown" retry reason.
-            # The parser sets subtype even when the error event carried no
-            # message, so fall back to it.
+            # The is_error gate matters: a qwen result event carries subtype
+            # "success" even on a run that merely missed the outcome marker,
+            # and rewriting that into failed("success") would invert the
+            # reason on the retry log and the escalation comment. The parser
+            # sets subtype even when the error event carried no message, so
+            # fall back to it.
             detail = run_metrics.error_message or run_metrics.subtype
             if detail:
                 outcome = stages.Outcome(kind="failed", detail=detail[:500])
