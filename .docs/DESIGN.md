@@ -4,8 +4,9 @@
 
 GitHub issues act as the task queue ("leader board"). A single long-running
 orchestration service polls the GitHub API for issues carrying `agent:*` labels
-and executes each pipeline stage by launching headless Qwen Code
-(`qwen -p`) with the matching skill from `skills/`.
+and executes each pipeline stage by launching the configured agent harness
+headless — Qwen Code (`qwen -p`) by default, or OpenCode (`opencode run`) via
+the `harness` config key — with the matching skill from `skills/`.
 
 The service runs on a dedicated host (VM, server, or container) with network
 access to GitHub. Connectivity is strictly outbound: the service polls
@@ -95,24 +96,34 @@ comment and waiting for the user to answer and restore the trigger label.
 
 - Single worker process, serialized by an internal lock — label swaps are not
   atomic on the GitHub side, so exactly one claimer is required.
-- Executes the stage skill via headless Qwen Code in the repository checkout,
-  passing issue number, PR number (if any), and round count in the prompt.
-- Qwen Code is always started with `-y` (yolo mode) so the agent can edit,
-  test, commit, push, and open PRs without interactive approvals.
+- Executes the stage skill via the configured **agent harness** (see
+  `service/harness.py`) in the repository checkout, passing issue number, PR
+  number (if any), and round count in the prompt. The harness adapter is the
+  only harness-specific code in the service: it builds the CLI invocation and
+  parses the event stream; everything else (labels, GitHub, state, skills
+  prompt) is harness-agnostic.
+- Both harnesses run headless with auto-approval (qwen's `-y`, opencode's
+  `--auto`) so the agent can edit, test, commit, push, and open PRs without
+  interactive approvals.
 - Each stage may run with a **different model and reasoning effort**,
-  resolved from the `agents:` config section (see Configuration); CLI flags /
-  settings for model selection are translated from that config at invocation
-  time.
-- Agent output is streamed: qwen runs with `-o stream-json` (live JSONL
-  events) and the worker writes every line to a per-run log file
+  resolved from the `agents:` config section (see Configuration); the harness
+  translates that config into the corresponding CLI flags at invocation time.
+  Model ids are harness-specific (qwen model names vs opencode's
+  `provider/model#variant`).
+- Agent output is streamed: qwen runs with `-o stream-json` and opencode with
+  `run --format json` (live JSONL events in both cases) and the worker writes
+  every line to a per-run log file
   (`runs/<repo-slug>/issue-<n>-<stage>-<ts>.log`). This is a prerequisite
   for the dashboard (see Roadmap) and the source of run metrics (below).
-- **Run metrics**: after each run the service parses the final `result`
-  event and posts a metrics comment to the issue — model used, configured
-  reasoning effort, input/output/cached/reasoning token counts, tool-call
-  counts, turns, and wall/API time (`service/metrics.py`). Agents cannot
-  observe their own token usage, so the service reports it; posting is
-  best-effort and never breaks the pipeline.
+- **Run metrics**: after each run the service parses the event stream and
+  posts a metrics comment to the issue — model used, configured reasoning
+  effort, input/output/cached/reasoning token counts, tool-call counts,
+  turns, and wall/API time (`service/metrics.py`). The two event shapes
+  differ: qwen ends with an aggregate `result` event; opencode reports
+  per-step token counts on `step_finish` events (summed by the parser), no
+  model name (the configured model is used), and no separate API time.
+  Agents cannot observe their own token usage, so the service reports it;
+  posting is best-effort and never breaks the pipeline.
 
 ### Outcome contract
 
@@ -162,6 +173,7 @@ YAML config file. **Multiple repositories** are watched via a
 | `max_retries` | retries per stage before escalation (`N`) |
 | `max_review_rounds` | dev⇄review loop cap (`X`) |
 | `agent_timeout_seconds` | kill a stage run exceeding this |
+| `harness` | agent CLI that executes the stages: `qwen` (default) or `opencode` |
 | `agents` | per-stage model / reasoning-effort overrides (below) |
 
 The legacy single-repo form (top-level `repo`/`workspace`/`deploy_command`)
@@ -253,9 +265,11 @@ agents:
 ```
 
 The worker resolves `agents.<stage>` over `agents.default` and translates it
-into the corresponding Qwen Code CLI flags / settings for the invocation.
-(Exact flag names for model and reasoning effort to be confirmed against the
-installed Qwen Code version at implementation time.)
+into the corresponding harness CLI flags for the invocation (qwen: `-m`;
+opencode: `--model provider/model#variant`). Model ids are not
+interchangeable between harnesses.
+(Reasoning effort remains unimplemented for both harnesses; the worker warns
+when one is configured.)
 
 Authentication via `GH_TOKEN` environment variable, scoped to the single
 target repository.
@@ -301,7 +315,8 @@ GitHub access and needs no token**.
     until the run leaves `running` (checked in the state db) and sends a
     `done` event. Heartbeat comments keep the connection alive.
 - The frontend renders the stream-json events client-side (assistant text,
-  tool calls, final result) instead of raw JSONL.
+  tool calls, final result for qwen; text parts, tool calls, per-step
+  token usage for opencode) instead of raw JSONL.
 - **Enablers in the service**: `state.db` is opened in WAL mode, and the
   worker records the run's `log_path` at start (not only at finish) so a
   stream can attach mid-run.
@@ -327,7 +342,7 @@ actions (pause, retry, cancel), which carry their own auth considerations.
 ## Repository layout
 
 ```
-skills/                 Qwen Code skills, one per pipeline stage
+skills/                 Agent skills, one per pipeline stage (shared by both harnesses)
   po/                   business requirements
   architect/            software architecture + implementation plan
   developer/            implementation + PR
@@ -337,9 +352,11 @@ skills/                 Qwen Code skills, one per pipeline stage
 service/                orchestration service
   main.py               entry point: reconcile + poll-and-work loop
   poller.py             sweep open issues, FIFO queue of claimable triggers
-  worker.py             claim, headless qwen run, outcome parsing, transitions
+  worker.py             claim, headless agent run, outcome parsing, transitions
+  harness.py            agent harness adapters: qwen / opencode CLI invocation + output parsing
   stages.py             label/stage definitions (single source of truth)
   github.py             thin REST client (auth, rate-limit backoff)
+  metrics.py            per-harness event-stream parsing + metrics comments
   state.py              sqlite: run history, retries, review rounds, stale claims
   config.py             YAML config loading + validation (multi-repo)
   workspace.py          clone management + best-effort workspace sync

@@ -171,6 +171,42 @@ function renderLine(line) {
     out.lastChild.className = ev.is_error ? "err" : "result";
   } else if (ev.type === "system") {
     raw(out, "[" + (ev.subtype || "system") + "]");
+  } else if (ev.type === "text") {
+    // opencode: a complete text part — append to the running block for its
+    // message (every part carries part.messageID).
+    const p = ev.part || {};
+    textDelta(out, p.text || "", p.messageID || "");
+  } else if (ev.type === "tool_use") {
+    // opencode: one tool call with its final state (input, status). A shell
+    // command that exits non-zero still reports the tool "completed" — the
+    // exit code is nested in state.metadata.metadata.exit — so count that as
+    // an error too, matching the metrics parser (service/metrics.py).
+    const p = ev.part || {};
+    const st = p.state || {};
+    const meta = st.metadata || {};
+    const inner = meta.metadata || {};
+    const exit = inner.exit;
+    tool(out, p.tool || "?", { input: st.input },
+         st.status === "error" || (typeof exit === "number" && exit !== 0));
+  } else if (ev.type === "step_finish") {
+    // opencode: per-step token usage. `tokens.input` counts only uncached
+    // prompt tokens (reads and writes are separate), so sum all three — the
+    // same total the metrics parser reports (service/metrics.py).
+    const p = ev.part || {};
+    const t = p.tokens || {};
+    const cache = t.cache || {};
+    raw(out, "· step " + (p.reason || "?") + " — tokens in " +
+      ((t.input || 0) + (cache.read || 0) + (cache.write || 0)) + " / out " + (t.output || 0) +
+      ((t.reasoning) ? " / reasoning " + t.reasoning : ""));
+  } else if (ev.type === "error") {
+    // opencode: structured run failure (e.g. provider.no-route).
+    const e = ev.error || {};
+    const div = document.createElement("div");
+    div.className = "err";
+    div.textContent = "✗ " + (e.type || "error") + ": " + (e.message || "");
+    out.appendChild(div);
+  } else if (ev.type === "step_start") {
+    // opencode: noise between steps; render nothing.
   } else {
     raw(out, line);
   }
@@ -182,12 +218,25 @@ function text(out, s) {
   div.textContent = s;
   out.appendChild(div);
 }
-function tool(out, name, block) {
+function textDelta(out, s, messageID) {
+  // opencode emits each text part complete; keep appending to the last
+  // plain-text div only while it belongs to the same message, so distinct
+  // messages never merge (and deltas within one message still coalesce).
+  if (!s) return;
+  let div = out.lastChild;
+  if (!div || div.className || div.dataset.msg !== messageID) {
+    div = document.createElement("div");
+    div.dataset.msg = messageID || "";
+    out.appendChild(div);
+  }
+  div.textContent += s;
+}
+function tool(out, name, block, isError) {
   const div = document.createElement("div");
-  div.className = "tool";
+  div.className = isError ? "err" : "tool";
   let args = block.input || block.arguments || {};
   const brief = typeof args === "string" ? args : JSON.stringify(args);
-  div.textContent = "⚙ " + name + (brief ? "  " + brief.slice(0, 300) : "");
+  div.textContent = (isError ? "✗ " : "⚙ ") + name + (brief ? "  " + brief.slice(0, 300) : "");
   out.appendChild(div);
 }
 function raw(out, s) {

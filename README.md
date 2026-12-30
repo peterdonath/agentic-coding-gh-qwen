@@ -1,10 +1,11 @@
 # agentic-coding-gh-qwen
 
-Agentic coding orchestration using GitHub issues as the work queue and headless
-Qwen Code agents as the workers.
+Agentic coding orchestration using GitHub issues as the work queue and
+headless coding agents as the workers. The agent harness is pluggable:
+**Qwen Code** (default) or **OpenCode**.
 
 GitHub issues drive a label-based pipeline; a polling service picks up labeled
-issues and executes each stage by invoking Qwen Code with the skills in
+issues and executes each stage by invoking the agent CLI with the skills in
 [`skills/`](skills/). All GitHub connectivity is outbound-only — no public
 endpoints, no GitHub Actions.
 
@@ -32,8 +33,9 @@ and reasoning-effort configuration, dashboard roadmap — in
 [`.docs/DESIGN.md`](.docs/DESIGN.md).
 
 Each pipeline stage can run with a different model and reasoning effort
-(config-driven); agents run headless in `-y` (yolo) mode. A read-only status
-dashboard with streamed live agent output is planned as a follow-up.
+(config-driven); agents run headless with auto-approval (`qwen -y`,
+`opencode run --auto`). A read-only status dashboard with streamed live agent
+output is planned as a follow-up.
 
 ## How to run this project
 
@@ -44,7 +46,12 @@ or a container. The steps below assume a Linux environment.
 
 - Python **3.11+**, `git`, and the `gh` CLI (authenticated with write access
   to every target repository)
-- The `qwen` CLI installed and authenticated — it executes the agent stages
+- The agent CLI for your configured harness, installed and authenticated — it
+  executes the agent stages:
+  - `harness: qwen` (default): the `qwen` CLI
+  - `harness: opencode`: the `opencode` CLI, with at least one provider
+    authenticated (`opencode auth login` or provider API keys in the
+    environment)
 - A GitHub token (classic PAT with `repo` scope, or fine-grained with issues/PR
   access) exported as `GH_TOKEN`; it must reach every configured repository
 
@@ -64,10 +71,12 @@ cp config.example.yaml config.yaml
 
 Edit `config.yaml`: list each repository under `repositories:` with either an
 existing `workspace:` checkout or `clone: true` (the service clones into
-`clone_root/` and keeps it updated). Adjust `max_review_rounds`,
-`max_retries`, per-stage `agents:` models, and `deploy_command`. Claimed
-issues are moved from "Backlog" to "In progress" via GitHub's native issue
-status (`issue_status: true` by default). Then:
+`clone_root/` and keeps it updated). Adjust `harness` (`qwen` or `opencode`),
+`max_review_rounds`, `max_retries`, per-stage `agents:` models, and
+`deploy_command`. Model ids are harness-specific: qwen model names vs
+opencode's `provider/model#variant` format. Claimed issues are moved from
+"Backlog" to "In progress" via GitHub's native issue status
+(`issue_status: true` by default). Then:
 
 ```bash
 export GH_TOKEN=<your-token>
@@ -83,9 +92,16 @@ export GH_TOKEN=<your-token>
 ### Install the skills into the agent runtime
 
 The agents run inside the **target** repository's checkout, so the skills in
-`skills/` must be visible to qwen there — copy `skills/*` into the target
-checkout's project skills directory (`.qwen/skills/`) or into the service
-user's skills directory (`~/.qwen/skills/`).
+`skills/` must be visible to the agent harness there. The `SKILL.md` format is
+shared by both harnesses — the same files work for either, only the install
+location differs:
+
+- **qwen**: copy `skills/*` into the target checkout's project skills
+  directory (`.qwen/skills/`) or into the service user's skills directory
+  (`~/.qwen/skills/`).
+- **opencode**: copy `skills/*` into the target checkout's `.opencode/skills/`
+  or into the service user's `~/.config/opencode/skills/` (opencode also
+  discovers `.claude/skills/` and `.agents/skills/` for compatibility).
 
 ### Run
 
