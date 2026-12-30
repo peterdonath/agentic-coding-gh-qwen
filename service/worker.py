@@ -153,7 +153,7 @@ class Worker:
         self.state.set_run_log_path(run_id, str(log_path))
         log.info("%s#%s: launching: %s", self.repo.repo, issue, " ".join(cmd[:3]) + " ...")
 
-        output, timed_out = self._spawn(cmd, log_path)
+        output, timed_out, returncode = self._spawn(cmd, log_path)
         text, run_metrics = harness.parse_output(output)
         if run_metrics is not None and not run_metrics.model and agent_cfg.model:
             # The opencode event stream carries no model name; the configured
@@ -174,6 +174,15 @@ class Worker:
             detail = run_metrics.error_message or run_metrics.subtype
             if detail:
                 outcome = stages.Outcome(kind="failed", detail=detail[:500])
+        if outcome.kind == "unknown" and not timed_out and returncode not in (0, None):
+            # The CLI itself failed (bad flags, usage help, auth error) with
+            # no structured error event and no outcome marker; a bare
+            # "unknown" retry hides the exit code from the retry log and the
+            # escalation comment. An agent that emitted a marker keeps it
+            # even on a non-zero exit, and a timeout keeps its own reason.
+            outcome = stages.Outcome(
+                kind="failed", detail=f"{harness.name} exited with code {returncode}"
+            )
         return outcome, run_metrics, log_path, timed_out
 
     def _post_metrics(self, issue: int, stage: str, outcome: stages.Outcome, run_metrics) -> None:
@@ -231,8 +240,14 @@ class Worker:
             f'  AGENT_OUTCOME: {{"outcome": <one of: {outcomes}>}}\n'
         )
 
-    def _spawn(self, cmd: list[str], log_path: Path) -> tuple[str, bool]:
-        """Run the agent, streaming stdout+stderr to the log file. Returns (output, timed_out)."""
+    def _spawn(self, cmd: list[str], log_path: Path) -> tuple[str, bool, int | None]:
+        """Run the agent, streaming stdout+stderr to the log file.
+
+        Returns (output, timed_out, returncode). The exit status matters: a
+        CLI-level failure (bad flags, auth error printed as plain text) emits
+        no structured error event and no outcome marker, and the caller maps
+        it to a `failed` outcome so the reason reaches the retry log.
+        """
         with log_path.open("w") as fh:
             proc = subprocess.Popen(
                 cmd,
@@ -270,7 +285,7 @@ class Worker:
                 fh.write(line)
                 fh.flush()
             proc.wait()
-            return "".join(chunks), timed_out
+            return "".join(chunks), timed_out, proc.returncode
 
     @staticmethod
     def _parse_outcome(output: str) -> stages.Outcome:

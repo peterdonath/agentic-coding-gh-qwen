@@ -54,7 +54,7 @@ class TestUnknownOutcomeFallback(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
 
-    def _run(self, harness: str, output: str):
+    def _run(self, harness: str, output: str, returncode: int = 0, timed_out: bool = False):
         cfg = Config(
             repositories=[RepoConfig(repo="o/r", workspace=str(self.root))],
             harness=harness,
@@ -65,7 +65,7 @@ class TestUnknownOutcomeFallback(unittest.TestCase):
         repo = cfg.repositories[0]
         worker = Worker(cfg, gh=None, state=state, repo=repo, workspace_dir=self.root)
         # No CLI launch: feed the parser a captured/synthetic event stream.
-        worker._spawn = lambda cmd, log_path: (output, False)
+        worker._spawn = lambda cmd, log_path: (output, timed_out, returncode)
         run_id = state.start_run(repo.repo, 1, "developer")
         st = IssueState(repo=repo.repo, issue=1)
         outcome, _metrics, _log_path, _timed_out = worker._run_agent(1, "developer", st, run_id)
@@ -121,6 +121,39 @@ class TestUnknownOutcomeFallback(unittest.TestCase):
                 },
             ),
         )
+        self.assertEqual(outcome.kind, "unknown")
+
+    def test_nonzero_exit_without_marker_fails_with_exit_code(self):
+        # Review round 3: a CLI-level failure (bad flags, usage help, auth
+        # error as plain text) emits no error event and no marker; the exit
+        # code must surface instead of a bare "unknown" retry reason.
+        outcome = self._run("opencode", "Usage: opencode run [options] [prompt]", returncode=1)
+        self.assertEqual(outcome.kind, "failed")
+        self.assertIn("exited with code 1", outcome.detail)
+
+    def test_nonzero_exit_with_marker_respects_the_marker(self):
+        outcome = self._run(
+            "opencode",
+            _ndjson(
+                {
+                    "type": "text",
+                    "part": {"text": 'done\nAGENT_OUTCOME: {"outcome": "done"}', "messageID": "m1"},
+                    "timestamp": 1,
+                },
+                {
+                    "type": "step_finish",
+                    "part": {"tokens": {"input": 1, "output": 2}},
+                    "timestamp": 2,
+                },
+            ),
+            returncode=1,
+        )
+        self.assertEqual(outcome.kind, "done")
+
+    def test_timeout_keeps_its_own_reason(self):
+        # Killed on timeout (SIGKILL -> negative returncode); the transition
+        # layer attributes the timeout, so the exit code must not rewrite it.
+        outcome = self._run("opencode", "", returncode=-9, timed_out=True)
         self.assertEqual(outcome.kind, "unknown")
 
 

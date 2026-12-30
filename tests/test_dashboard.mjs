@@ -5,7 +5,9 @@
 // (state.metadata.metadata.exit) must render as an error, matching the
 // metrics parser (service/metrics.py), which counts the same event as a
 // failed tool call. Also pins the per-messageID separation of opencode text
-// parts from the first review round.
+// parts from the first review round, and the review round 3 finding that
+// the per-step token line must include opencode's uncached-only `tokens.input`
+// plus cache reads and writes, matching the metrics parser's total.
 //
 // Run from the repo root:  node tests/test_dashboard.mjs
 
@@ -154,6 +156,22 @@ check("text parts coalesce per messageID and separate across messages", () => {
   assert.equal(kids.length, 2);
   assert.equal(kids[0].textContent, "STEP1 OK");
   assert.equal(kids[1].textContent, "STEP2 ");
+});
+
+check("step_finish token line sums input + cache read + cache write", () => {
+  const kids = renderLines([
+    {
+      type: "step_finish",
+      part: {
+        reason: "stop",
+        tokens: { input: 20, output: 88, reasoning: 5, cache: { read: 5122, write: 7 } },
+      },
+    },
+  ]);
+  // opencode's tokens.input counts only uncached prompt tokens; showing it
+  // alone reads "tokens in 20" for a step that processed ~5,149.
+  assert.equal(kids.length, 1);
+  assert.match(kids[0].textContent, /tokens in 5149 \/ out 88 \/ reasoning 5/);
 });
 
 if (failures) {

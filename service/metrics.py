@@ -137,6 +137,13 @@ def parse_opencode_output(output: str) -> tuple[str, RunMetrics | None]:
     last_ts = 0
     error_type = ""
     error_message = ""
+    # Whether the stream carried any event the metrics could describe. A
+    # stream of only `step_start` events (or non-JSON noise) would otherwise
+    # yield an all-zero RunMetrics, and every retry would post a "0 tokens,
+    # 0.0 s" comment; the qwen parser likewise returns None without a result
+    # event. Error-only streams still yield metrics — the worker's is_error
+    # gate depends on them.
+    saw_activity = False
 
     for ev in events:
         if not isinstance(ev, dict):
@@ -150,8 +157,10 @@ def parse_opencode_output(output: str) -> tuple[str, RunMetrics | None]:
             last_ts = ts
 
         if ev_type == "text":
+            saw_activity = True
             texts.append(str(part.get("text") or ""))
         elif ev_type == "tool_use":
+            saw_activity = True
             # One event per tool call. state.status "error" covers tool-level
             # failures, but a shell command that exits non-zero still reports
             # the tool "completed" — the exit code is nested in
@@ -164,21 +173,31 @@ def parse_opencode_output(output: str) -> tuple[str, RunMetrics | None]:
                 tool_calls_fail += 1
         elif ev_type == "step_finish":
             steps += 1
+            saw_activity = True
             toks = part.get("tokens") if isinstance(part.get("tokens"), dict) else {}
             cache = toks.get("cache") if isinstance(toks.get("cache"), dict) else {}
             # opencode's `input` counts only uncached prompt tokens, unlike
-            # qwen's usage.input_tokens, which includes cache reads. Add the
-            # cache reads so "Input tokens" reports the true prompt size in
-            # both harnesses; the cached count stays as a separate row (a
-            # subset of the total).
-            tokens_in += int(toks.get("input") or 0) + int(cache.get("read") or 0)
+            # qwen's usage.input_tokens, which includes cache reads and cache
+            # creation. Add both cache fields so "Input tokens" reports the
+            # true prompt size in both harnesses; the cached row stays
+            # read-only (an accurate subset in both, matching qwen's
+            # usage.cache_read_input_tokens).
+            tokens_in += (
+                int(toks.get("input") or 0)
+                + int(cache.get("read") or 0)
+                + int(cache.get("write") or 0)
+            )
             tokens_out += int(toks.get("output") or 0)
             reasoning_tokens += int(toks.get("reasoning") or 0)
             cached_tokens += int(cache.get("read") or 0)
         elif ev_type == "error":
+            saw_activity = True
             err = ev.get("error") if isinstance(ev.get("error"), dict) else {}
             error_type = str(err.get("type") or "")
             error_message = str(err.get("message") or "")
+
+    if not saw_activity:
+        return "", None
 
     duration_ms = max(0, int(last_ts - first_ts)) if last_ts > first_ts else 0
     metrics = RunMetrics(
@@ -213,12 +232,21 @@ def _tool_exit_code(state: dict) -> int | None:
 
     opencode's shell tools nest it as `state.metadata.metadata.exit`; a
     non-zero exit means the command failed even though the tool itself
-    reports status "completed".
+    reports status "completed". Booleans are rejected (isinstance(True, int)
+    holds in Python, but a boolean is not an exit code — and the dashboard's
+    typeof check rejects it too); integral floats are accepted so the two
+    surfaces agree on values like 7.0.
     """
     meta = state.get("metadata") if isinstance(state.get("metadata"), dict) else {}
     inner = meta.get("metadata") if isinstance(meta.get("metadata"), dict) else {}
     code = inner.get("exit")
-    return code if isinstance(code, int) else None
+    if isinstance(code, bool):
+        return None
+    if isinstance(code, int):
+        return code
+    if isinstance(code, float) and code.is_integer():
+        return int(code)
+    return None
 
 
 def _parse_events(output: str) -> list | None:

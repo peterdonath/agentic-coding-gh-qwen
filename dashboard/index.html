@@ -189,11 +189,14 @@ function renderLine(line) {
     tool(out, p.tool || "?", { input: st.input },
          st.status === "error" || (typeof exit === "number" && exit !== 0));
   } else if (ev.type === "step_finish") {
-    // opencode: per-step token usage.
+    // opencode: per-step token usage. `tokens.input` counts only uncached
+    // prompt tokens (reads and writes are separate), so sum all three — the
+    // same total the metrics parser reports (service/metrics.py).
     const p = ev.part || {};
     const t = p.tokens || {};
+    const cache = t.cache || {};
     raw(out, "· step " + (p.reason || "?") + " — tokens in " +
-      (t.input || 0) + " / out " + (t.output || 0) +
+      ((t.input || 0) + (cache.read || 0) + (cache.write || 0)) + " / out " + (t.output || 0) +
       ((t.reasoning) ? " / reasoning " + t.reasoning : ""));
   } else if (ev.type === "error") {
     // opencode: structured run failure (e.g. provider.no-route).
