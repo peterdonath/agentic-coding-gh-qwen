@@ -87,14 +87,22 @@ comment and waiting for the user to answer and restore the trigger label.
   incremented. Round counter exceeds configured cap `X` →
   `agent:human_review_needed`.
 - **PR review approved** → the pr-review stage has no dev⇄review loop
-  (Dependabot won't respond to change requests): `approved` makes the
-  service remove `agent:pr_review_in_progress` (before the merge, so the
-  claim label can never outlive the run; restored if the merge itself
-  fails), then squash-merge with `delete_branch: true`. No issue close (a
-  merged PR leaves the open list by itself) and no deploy label —
-  deployment stays issue-driven. `escalated` goes straight to
-  `agent:human_review_needed` without burning retries; `failed`/`unknown`
-  keep the standard bounded retry path.
+  (Dependabot won't respond to change requests): the service reads the PR's
+  head SHA **before** the agent launches, and `approved` makes it remove
+  `agent:pr_review_in_progress` (before the merge, so the claim label can
+  never outlive the run), then squash-merge with `delete_branch: true`
+  **pinned to that SHA** — Dependabot rebase/force-push on its own, and a
+  head that moved during the review is rejected with 409 instead of merging
+  unreviewed commits. A failed merge (conflict, branch protection, moved
+  head, token without write access, rate limit) escalates to
+  `agent:human_review_needed` with the error rather than leaving the PR
+  stuck behind a busy label — reconciliation only runs at startup, and a
+  merge failure is not something a re-queue fixes. No issue close (a merged
+  PR leaves the open list by itself) and no deploy label — deployment stays
+  issue-driven. `escalated` goes straight to `agent:human_review_needed`
+  without burning retries; `failed`/`unknown` keep the standard bounded
+  retry path; any other outcome (including `split`, which is PO-only) is
+  off-vocabulary and escalates without merging.
 - **needs_info re-pickup**: if an agent finds no new user comment since its
   question, it re-asks once, then escalates to `agent:human_review_needed`.
 
@@ -226,6 +234,15 @@ cleans, so unpushed work from an interrupted run survives; failures are
 logged as warnings and the run proceeds. Later stages are **not** force-checked-out —
 they build on whatever git state the previous stage left, which is what lets
 the developer's branch persist across review rounds.
+
+**PR stages are the exception, and the service undoes them**: the
+pr-review skill checks the PR head out (detached) into the same shared
+workspace, so the worker snapshots the current branch before a PR run and
+restores it afterwards — in a `finally`, so it also happens after a timeout
+or a crashed run. Without this, an issue stage later in the same sweep
+would test or deploy the Dependabot tree. The restore is best-effort (a
+dirty tree can block it; that is logged), and a workspace already in
+detached HEAD has no branch to restore.
 
 ### The developer is the first stage that modifies
 

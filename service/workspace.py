@@ -59,6 +59,25 @@ def default_branch(path: Path) -> str | None:
     return None
 
 
+def current_branch(path: Path) -> str | None:
+    """The branch HEAD points at; None when detached or unresolvable."""
+    rc, out, _err = _git(["-C", str(path), "symbolic-ref", "--short", "HEAD"])
+    return out if rc == 0 and out else None
+
+
+def restore_branch(path: Path, branch: str) -> None:
+    """Best-effort: check `branch` out again. Never raises.
+
+    PR-stage runs check the PR head out into the shared workspace; the worker
+    restores the pre-run branch afterwards (even after a timeout or a crashed
+    run) so issue stages later in the sweep don't inherit the PR's tree. A
+    dirty tree can make the checkout fail — that is logged, not raised.
+    """
+    rc, _out, err = _git(["-C", str(path), "checkout", branch])
+    if rc != 0:
+        log.warning("could not restore branch %s in %s: %s", branch, path, err[:200])
+
+
 def sync_workspace(path: Path) -> None:
     """Best-effort: fetch and fast-forward the default branch. Never raises.
 

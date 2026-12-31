@@ -187,9 +187,19 @@ class GitHub:
                 return pr["number"]
         return None
 
-    def merge_pr(self, pr: int) -> None:
-        self._request(
-            "PUT",
-            self._repo_url(f"/pulls/{pr}/merge"),
-            json={"merge_method": "squash", "delete_branch": True},
-        )
+    def get_pr(self, pr: int) -> dict:
+        resp = self._request("GET", self._repo_url(f"/pulls/{pr}"))
+        return resp.json()
+
+    def merge_pr(self, pr: int, sha: str | None = None) -> None:
+        """Squash-merge the PR and delete its branch.
+
+        `sha` pins the merge to an exact head: without it GitHub merges
+        whatever the PR head is *now*, and bots (Dependabot) rebase and
+        force-push between review and merge. With it, a head that moved
+        since the review started is rejected with 409 instead of merged.
+        """
+        body: dict = {"merge_method": "squash", "delete_branch": True}
+        if sha:
+            body["sha"] = sha
+        self._request("PUT", self._repo_url(f"/pulls/{pr}/merge"), json=body)

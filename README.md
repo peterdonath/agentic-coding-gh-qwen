@@ -58,8 +58,10 @@ or a container. The steps below assume a Linux environment.
   - `harness: opencode`: the `opencode` CLI, with at least one provider
     authenticated (`opencode auth login` or provider API keys in the
     environment)
-- A GitHub token (classic PAT with `repo` scope, or fine-grained with issues/PR
-  access) exported as `GH_TOKEN`; it must reach every configured repository
+- A GitHub token (classic PAT with `repo` scope, or fine-grained with issues,
+  pull requests, and **contents: write** access — merging PRs needs
+  Contents: write) exported as `GH_TOKEN`; it must reach every configured
+  repository
 
 ### Install
 
@@ -148,6 +150,15 @@ second systemd unit (`agent-dashboard.service`) alongside `agent-service`.
    Escalations land on `agent:human_review_needed`; re-label to resume.
 5. Dependency PRs: have Dependabot add `agent:pr_review` to its PRs
    (`labels:` under each `updates:` entry in `dependabot.yml`). The service
-   reviews each labeled PR — tests run against the PR head — and merges
-   approved ones; anything it cannot approve lands on
-   `agent:human_review_needed`.
+   reviews each labeled PR — the PR's dependencies are installed from its
+   lockfile and the test suite runs against the PR head — and merges
+   approved ones, pinned to the head SHA the agent reviewed (a force-push
+   during the review fails the merge instead of merging unreviewed
+   commits); anything it cannot approve lands on `agent:human_review_needed`.
+
+   > **Security note (supply chain):** the pr_review stage installs and runs
+   > code from a freshly published dependency inside an auto-approving agent
+   > process that inherits `GH_TOKEN` (which can merge). Treat that as a
+   > documented risk decision: keep the stage on repositories you trust,
+   > read the escalations, and consider running the dependency tests
+   > token-free or in a sandbox where that matters to you.

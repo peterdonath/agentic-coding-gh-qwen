@@ -10,7 +10,7 @@ import time
 
 from . import stages
 from .config import Config, RepoConfig, load
-from .github import GitHub
+from .github import GitHub, RateLimitExceeded
 from .poller import sweep
 from .state import State
 from .worker import Worker
@@ -80,7 +80,10 @@ def process_repo(repo_cfg: RepoConfig, gh: GitHub, state: State, cfg: Config) ->
         worker = Worker(cfg, gh, state, repo_cfg, workspace)
         try:
             worker.process(issue, stage)
-        except RuntimeError as exc:
+        except (RuntimeError, RateLimitExceeded) as exc:
+            # RateLimitExceeded is not a RuntimeError: without it, a
+            # rate-limited GitHub call anywhere in a run would take the
+            # whole service down instead of costing one item its sweep.
             log.error("%s#%s: stage %s errored: %s", repo_cfg.repo, issue, stage, exc)
 
 

@@ -14,11 +14,11 @@ from pathlib import Path
 
 from . import stages
 from .config import Config, RepoConfig
-from .github import GitHub
+from .github import GitHub, RateLimitExceeded
 from .harness import get_harness
 from .metrics import render_metrics_comment
 from .state import IssueState, State
-from .workspace import sync_workspace
+from .workspace import current_branch, restore_branch, sync_workspace
 
 log = logging.getLogger(__name__)
 
@@ -72,6 +72,21 @@ class Worker:
             sync_workspace(self.workspace_dir)
 
         st = self.state.issue_state(self.repo.repo, issue)
+
+        # Pin the merge to the head about to be reviewed: Dependabot rebases
+        # and force-pushes on its own, and a review can last as long as the
+        # agent timeout — merge_pr() merges exactly this SHA (GitHub 409s
+        # when the head moved since), so unreviewed commits can never slip
+        # in. Without a SHA there is nothing safe to merge: take the bounded
+        # retry path instead of launching the agent.
+        reviewed_sha: str | None = None
+        if stage in stages.PR_STAGES:
+            try:
+                reviewed_sha = self._pr_head_sha(issue)
+            except (RuntimeError, RateLimitExceeded) as exc:
+                self._fail_stage(issue, stage, st, f"could not read the PR head: {exc}")
+                return
+
         # The same 1-based round the reviewer prompt announces, persisted on
         # the run so the dashboard can report which round a finished run
         # belonged to rather than whatever the counter reads now.
@@ -81,7 +96,16 @@ class Worker:
         )
         log.info("%s#%s: running stage %s (run %s)", self.repo.repo, issue, stage, run_id)
 
-        outcome, run_metrics, log_path, timed_out = self._run_agent(issue, stage, st, run_id)
+        # PR stages check the PR head out into the shared workspace; snapshot
+        # where we were and restore it afterwards — in a finally, so it also
+        # happens after a timeout or a crashed run — otherwise issue stages
+        # later in the same sweep would test or deploy the Dependabot tree.
+        restore_to = current_branch(self.workspace_dir) if stage in stages.PR_STAGES else None
+        try:
+            outcome, run_metrics, log_path, timed_out = self._run_agent(issue, stage, st, run_id)
+        finally:
+            if restore_to is not None:
+                restore_branch(self.workspace_dir, restore_to)
 
         success = outcome.kind in ("done", "approved", "changes_requested", "split")
         self.state.finish_run(
@@ -91,9 +115,30 @@ class Worker:
             log_path=str(log_path),
         )
         self._post_metrics(issue, stage, outcome, run_metrics)
-        self._transition(issue, stage, outcome, st, timed_out)
+        self._transition(issue, stage, outcome, st, timed_out, reviewed_sha=reviewed_sha)
 
     # -- claim ------------------------------------------------------------
+
+    def _pr_head_sha(self, pr: int) -> str:
+        """The PR's current head SHA — the commit the review is pinned to."""
+        data = self.gh.get_pr(pr)
+        sha = (data.get("head") or {}).get("sha")
+        if not sha:
+            raise RuntimeError(f"PR #{pr} reported no head sha")
+        return sha
+
+    def _fail_stage(self, issue: int, stage: str, st: IssueState, reason: str) -> None:
+        """Bounded retry-or-escalate for a stage that could not complete —
+        an agent failure/timeout, or a setup error before the run started."""
+        st.retries += 1
+        if st.retries <= self.cfg.max_retries:
+            self.state.save_issue_state(st)
+            log.warning("issue #%s: stage %s failed (%s); retry %s/%s",
+                        issue, stage, reason, st.retries, self.cfg.max_retries)
+            self._swap(issue, stages.IN_PROGRESS[stage], stages.STAGE_TO_TRIGGER[stage])
+        else:
+            self.state.save_issue_state(st)
+            self._escalate(issue, stage, f"stage {stage} failed after {st.retries} retries: {reason}")
 
     def _claim(self, issue: int, stage: str) -> bool:
         """Remove the trigger label, then add the in_progress label.
@@ -336,21 +381,19 @@ class Worker:
     # -- exit transitions ------------------------------------------------------
 
     def _transition(
-        self, issue: int, stage: str, outcome: stages.Outcome, st: IssueState, timed_out: bool
+        self,
+        issue: int,
+        stage: str,
+        outcome: stages.Outcome,
+        st: IssueState,
+        timed_out: bool,
+        reviewed_sha: str | None = None,
     ) -> None:
         in_progress = stages.IN_PROGRESS[stage]
 
         if outcome.kind in ("failed", "unknown"):
             reason = "agent timed out" if timed_out else (outcome.detail or outcome.kind)
-            st.retries += 1
-            if st.retries <= self.cfg.max_retries:
-                self.state.save_issue_state(st)
-                log.warning("issue #%s: stage %s failed (%s); retry %s/%s",
-                            issue, stage, reason, st.retries, self.cfg.max_retries)
-                self._swap(issue, in_progress, stages.STAGE_TO_TRIGGER[stage])
-            else:
-                self.state.save_issue_state(st)
-                self._escalate(issue, stage, f"stage {stage} failed after {st.retries} retries: {reason}")
+            self._fail_stage(issue, stage, st, reason)
             return
 
         st.retries = 0
@@ -365,7 +408,12 @@ class Worker:
             )
             return
 
-        if outcome.kind == "split":
+        if outcome.kind == "split" and stage == "po":
+            # `split` is the PO's epic outcome. Guarding it here keeps a
+            # pr_review run that reports `split` (off-vocabulary for PR
+            # stages) out of this branch — without the guard it would clear
+            # the pipeline labels and the PR would silently leave the
+            # pipeline instead of escalating.
             # The service makes the parent-child links itself, from the story
             # numbers the agent reported. An earlier design left the linking to
             # the PO stage, which signalled two splits without linking a single
@@ -399,7 +447,7 @@ class Worker:
         elif stage == "reviewer":
             self._after_review(issue, outcome, st)
         elif stage in stages.PR_STAGES:
-            self._after_pr_review(issue, outcome, st)
+            self._after_pr_review(issue, outcome, st, reviewed_sha=reviewed_sha)
         elif stage == "deploy":
             self.state.save_issue_state(st)
             # Close before dropping the claim: if the close fails the claim
@@ -468,29 +516,43 @@ class Worker:
                  issue, st.review_round, self.cfg.max_review_rounds)
         self._swap(issue, in_progress, stages.STAGE_TO_TRIGGER["developer"])
 
-    def _after_pr_review(self, pr: int, outcome: stages.Outcome, st: IssueState) -> None:
+    def _after_pr_review(
+        self,
+        pr: int,
+        outcome: stages.Outcome,
+        st: IssueState,
+        reviewed_sha: str | None = None,
+    ) -> None:
         """Transition after a PR-stage run (pr_review).
 
         The prompt offers approved | escalated only — there is no dev⇄review
         loop with Dependabot (it won't respond to change requests), and
         `escalated` is already handled generically in _transition. `approved`
-        merges; anything else reaching here is off-vocabulary and escalates
-        rather than guessing — what gets merged is exactly what was reviewed.
+        merges pinned to `reviewed_sha` (the head read before the agent
+        launched): a force-push during the run makes GitHub reject the merge
+        with 409 instead of merging unreviewed commits. Anything else
+        reaching here is off-vocabulary and escalates rather than guessing —
+        what gets merged is exactly what was reviewed.
         """
         in_progress = stages.IN_PROGRESS["pr_review"]
 
         if outcome.kind == "approved":
-            log.info("PR #%s: pr_review approved; squash-merging", pr)
+            log.info("PR #%s: pr_review approved; squash-merging head %s",
+                     pr, reviewed_sha or "(unpinned)")
             self.state.save_issue_state(st)
             # Drop the claim label BEFORE merging so it can never outlive the
-            # run; restore it if the merge itself fails, so the PR stays
-            # reconcilable instead of unclaimed.
+            # run. A failed merge — conflict, branch protection, moved head,
+            # token without write access, rate limit — must not leave the PR
+            # stuck behind a busy label (reconciliation only runs at
+            # startup), so escalate with the error instead. RateLimitExceeded
+            # is not a RuntimeError; it has to be listed explicitly or it
+            # would escape to main and kill the service.
             self.gh.remove_label(pr, in_progress)
             try:
-                self.gh.merge_pr(pr)
-            except RuntimeError:
-                self.gh.add_label(pr, in_progress)
-                raise
+                self.gh.merge_pr(pr, sha=reviewed_sha)
+            except (RuntimeError, RateLimitExceeded) as exc:
+                self._escalate(pr, "pr_review", f"squash-merge failed: {exc}")
+                return
             # No close: a merged PR leaves the open list by itself. No deploy
             # label: deployment stays issue-driven (v1 ends at the merge).
             return

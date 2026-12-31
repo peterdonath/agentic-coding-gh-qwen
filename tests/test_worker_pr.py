@@ -2,22 +2,28 @@
 
 The pr_review stage runs on PR numbers: the prompt says "pull request" and
 offers approved | escalated; the native issue status is skipped for PR
-stages; `approved` squash-merges with no issue close and no deploy label
-(v1 ends at the merge); `escalated` goes straight to human review without
+stages; `approved` squash-merges — pinned to the head SHA read before the
+agent launched, so a force-push during the run cannot merge unreviewed
+commits — with no issue close and no deploy label (v1 ends at the merge);
+a failed merge (or a rate-limited one) escalates instead of leaving the PR
+stuck behind a busy label; `escalated` goes straight to human review without
 burning retries — for any stage; `failed`/`unknown` keep the bounded retry
-path.
+path; PR runs restore the workspace's previous branch afterwards, even when
+the run raises.
 
 Run from the repo root:  python -m unittest discover -v
 """
 
 from __future__ import annotations
 
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 
 from service import stages
 from service.config import Config, RepoConfig
+from service.github import RateLimitExceeded
 from service.state import IssueState, State
 from service.worker import Worker
 
@@ -28,6 +34,9 @@ class StubGitHub:
     def __init__(self):
         self.events: list[tuple] = []
         self.merge_fails = False
+        self.merge_error: Exception | None = None  # raised instead of RuntimeError
+        self.head_sha = "sha000"
+        self.head_fetch_error: Exception | None = None
 
     def add_label(self, issue, label):
         self.events.append(("add_label", issue, label))
@@ -42,8 +51,15 @@ class StubGitHub:
     def set_issue_status(self, issue, status):
         self.events.append(("set_issue_status", issue, status))
 
-    def merge_pr(self, pr):
-        self.events.append(("merge_pr", pr))
+    def get_pr(self, pr):
+        if self.head_fetch_error:
+            raise self.head_fetch_error
+        return {"head": {"sha": self.head_sha}}
+
+    def merge_pr(self, pr, sha=None):
+        self.events.append(("merge_pr", pr, sha))
+        if self.merge_error:
+            raise self.merge_error
         if self.merge_fails:
             raise RuntimeError("merge failed")
 
@@ -80,8 +96,16 @@ class TestWorkerPR(unittest.TestCase):
 
     def _stub_spawn(self, outcome_line: str):
         # No CLI launch: feed the outcome parser a synthetic final line
-        # (the same override pattern test_worker_outcome.py uses).
-        self.worker._spawn = lambda cmd, log_path: (outcome_line, False, 0)
+        # (the same override pattern test_worker_outcome.py uses). The calls
+        # are recorded so tests can assert the agent never launched.
+        self.spawn_calls: list = []
+        calls = self.spawn_calls
+
+        def fake(cmd, log_path):
+            calls.append(cmd)
+            return (outcome_line, False, 0)
+
+        self.worker._spawn = fake
 
     # -- prompt ---------------------------------------------------------
 
@@ -120,25 +144,72 @@ class TestWorkerPR(unittest.TestCase):
         self.worker._transition(
             7, "pr_review", stages.Outcome(kind="approved"), st, False
         )
-        self.assertTrue(self.gh.has(("merge_pr", 7)))
+        # No reviewed SHA threaded in: the merge is unpinned (sha=None).
+        self.assertTrue(self.gh.has(("merge_pr", 7, None)))
         # The claim label is dropped BEFORE the merge and never restored.
         self.assertTrue(self.gh.has(("remove_label", 7, "agent:pr_review_in_progress")))
         self.assertLess(
             self.gh.index(("remove_label", 7, "agent:pr_review_in_progress")),
-            self.gh.index(("merge_pr", 7)),
+            self.gh.index(("merge_pr", 7, None)),
         )
         self.assertFalse(any(e[0] == "close_issue" for e in self.gh.events))
         self.assertFalse(self.gh.has(("add_label", 7, stages.DEPLOY)))
 
-    def test_transition_merge_failure_restores_claim_and_propagates(self):
+    def test_transition_approved_merges_pinned_to_reviewed_sha(self):
+        # The head SHA read before the agent launched must reach the merge
+        # call: GitHub then rejects (409) a head that moved since instead of
+        # merging unreviewed commits.
+        st = IssueState(repo="o/r", issue=7)
+        self.worker._transition(
+            7, "pr_review", stages.Outcome(kind="approved"), st, False,
+            reviewed_sha="abc123",
+        )
+        self.assertTrue(self.gh.has(("merge_pr", 7, "abc123")))
+
+    def test_transition_merge_failure_escalates_instead_of_leaving_the_pr_stuck(self):
+        # A failed merge (conflict, branch protection, moved head, token
+        # without write access) must not leave the PR behind a busy label —
+        # reconciliation only runs at startup — so it escalates with the
+        # error instead of restoring the claim and re-raising.
         self.gh.merge_fails = True
         st = IssueState(repo="o/r", issue=7)
-        with self.assertRaises(RuntimeError):
-            self.worker._transition(
-                7, "pr_review", stages.Outcome(kind="approved"), st, False
-            )
-        # The claim survives so reconciliation can re-queue the PR.
-        self.assertTrue(self.gh.has(("add_label", 7, "agent:pr_review_in_progress")))
+        self.worker._transition(
+            7, "pr_review", stages.Outcome(kind="approved"), st, False
+        )
+        self.assertTrue(self.gh.has(("add_label", 7, stages.HUMAN_REVIEW)))
+        self.assertTrue(
+            any("merge failed" in body for kind, _i, body in self.gh.events
+                if kind == "post_comment")
+        )
+        # The claim is not restored — the escalation replaces it.
+        self.assertFalse(self.gh.has(("add_label", 7, "agent:pr_review_in_progress")))
+
+    def test_transition_merge_rate_limit_escalates_too(self):
+        # RateLimitExceeded is not a RuntimeError: an except clause that
+        # only lists RuntimeError lets it escape to main and kill the
+        # service instead of escalating the PR.
+        self.gh.merge_error = RateLimitExceeded("giving up after repeated 403/429")
+        st = IssueState(repo="o/r", issue=7)
+        self.worker._transition(
+            7, "pr_review", stages.Outcome(kind="approved"), st, False
+        )
+        self.assertTrue(self.gh.has(("add_label", 7, stages.HUMAN_REVIEW)))
+        self.assertFalse(self.gh.has(("add_label", 7, "agent:pr_review_in_progress")))
+
+    def test_transition_split_from_pr_review_escalates_instead_of_quitting(self):
+        # `split` is the PO's epic outcome. Handled before the PR branch it
+        # would clear the pipeline labels and the PR would silently leave
+        # the pipeline; guarded to po, it is off-vocabulary here and
+        # escalates without merging.
+        st = IssueState(repo="o/r", issue=7)
+        self.worker._transition(
+            7, "pr_review", stages.Outcome(kind="split", issues=[1, 2]), st, False
+        )
+        self.assertTrue(self.gh.has(("add_label", 7, stages.HUMAN_REVIEW)))
+        self.assertFalse(any(e[0] == "merge_pr" for e in self.gh.events))
+        # The trigger label is untouched (the split branch would have
+        # removed it together with the claim).
+        self.assertFalse(self.gh.has(("remove_label", 7, "agent:pr_review")))
 
     def test_transition_escalated_goes_straight_to_human_review(self):
         st = IssueState(repo="o/r", issue=7)
@@ -179,6 +250,38 @@ class TestWorkerPR(unittest.TestCase):
         self.assertTrue(self.gh.has(("add_label", 7, stages.HUMAN_REVIEW)))
         self.assertFalse(any(e[0] == "merge_pr" for e in self.gh.events))
 
+    # -- process(): merge pinning ------------------------------------------
+
+    def test_process_pins_merge_to_head_read_before_the_run(self):
+        # The head SHA is read before the agent launches and pinned into the
+        # merge — the guarantee that what gets merged is exactly what was
+        # reviewed, even if Dependabot force-pushes mid-run.
+        self.gh.head_sha = "deadbeef"
+        self._stub_spawn('AGENT_OUTCOME: {"outcome": "approved"}')
+        self.worker.process(7, "pr_review")
+        self.assertTrue(self.gh.has(("merge_pr", 7, "deadbeef")))
+
+    def test_process_head_fetch_failure_takes_the_retry_path(self):
+        # Without a head SHA there is nothing safe to pin the merge to: the
+        # agent must not launch, and the item must not be left claimed —
+        # it takes the bounded retry path instead.
+        self.gh.head_fetch_error = RuntimeError("boom")
+        self._stub_spawn('AGENT_OUTCOME: {"outcome": "approved"}')
+        self.worker.process(7, "pr_review")
+        self.assertEqual(self.spawn_calls, [])  # the agent never ran
+        self.assertFalse(any(e[0] == "merge_pr" for e in self.gh.events))
+        self.assertTrue(self.gh.has(("add_label", 7, "agent:pr_review")))  # re-queued
+        self.assertFalse(self.gh.has(("add_label", 7, stages.HUMAN_REVIEW)))
+
+    def test_process_head_fetch_rate_limit_takes_the_retry_path(self):
+        # RateLimitExceeded is not a RuntimeError: the fetch guard must
+        # list it explicitly or it would kill the service.
+        self.gh.head_fetch_error = RateLimitExceeded("giving up")
+        self._stub_spawn('AGENT_OUTCOME: {"outcome": "approved"}')
+        self.worker.process(7, "pr_review")
+        self.assertEqual(self.spawn_calls, [])
+        self.assertTrue(self.gh.has(("add_label", 7, "agent:pr_review")))
+
     # -- transitions: escalated is a new marker for every stage ------------
 
     def test_transition_escalated_on_issue_stage_escalates(self):
@@ -196,6 +299,74 @@ class TestWorkerPR(unittest.TestCase):
         )
         self.assertEqual(outcome.kind, "escalated")
         self.assertEqual(outcome.detail, "x")
+
+
+class TestWorkerPRWorkspaceRestore(unittest.TestCase):
+    """PR runs check the PR head out into the shared workspace; the worker
+    must restore the pre-run branch afterwards — even after a timeout or a
+    crashed run — so issue stages later in the same sweep don't test or
+    deploy the Dependabot tree."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="worker-pr-ws-")
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.ws = self.root / "ws"
+        self.ws.mkdir()
+        self._git("init", "-q")
+        self._git("-c", "user.name=t", "-c", "user.email=t@e",
+                  "commit", "-q", "--allow-empty", "-m", "init")
+        self.base_branch = self._git_out("symbolic-ref", "--short", "HEAD")
+        self._git("branch", "pr-head")  # the "PR" branch the skill checks out
+        self.cfg = Config(
+            repositories=[RepoConfig(repo="o/r", workspace=str(self.ws))],
+            runs_dir=str(self.root / "runs"),
+        )
+        self.state = State(str(self.root / "state.db"))
+        self.addCleanup(self.state.close)
+        self.repo = self.cfg.repositories[0]
+        self.gh = StubGitHub()
+        self.worker = Worker(self.cfg, self.gh, self.state, self.repo, self.ws)
+
+    def _git(self, *args):
+        subprocess.run(("git", *args), cwd=self.ws, check=True,
+                       capture_output=True, text=True)
+
+    def _git_out(self, *args):
+        proc = subprocess.run(("git", *args), cwd=self.ws, check=True,
+                              capture_output=True, text=True)
+        return proc.stdout.strip()
+
+    def _head_branch(self):
+        return self._git_out("symbolic-ref", "--short", "HEAD")
+
+    def test_branch_restored_after_an_approved_run(self):
+        self.gh.head_sha = "abc123"
+
+        def spawn_on_pr_branch(cmd, log_path):
+            # Simulate the skill: leave the workspace on the PR head.
+            self._git("checkout", "-q", "pr-head")
+            return ('AGENT_OUTCOME: {"outcome": "approved"}', False, 0)
+
+        self.worker._spawn = spawn_on_pr_branch
+        self.worker.process(7, "pr_review")
+        self.assertEqual(self._head_branch(), self.base_branch)
+        self.assertTrue(self.gh.has(("merge_pr", 7, "abc123")))
+
+    def test_branch_restored_even_when_the_run_raises(self):
+        # Timeout/crash semantics: the restore lives in a finally, so it
+        # runs before the error propagates — the item's sweep neighbour
+        # never inherits the PR tree.
+        self.gh.head_sha = "abc123"
+
+        def exploding_spawn(cmd, log_path):
+            self._git("checkout", "-q", "pr-head")
+            raise RuntimeError("agent exploded")
+
+        self.worker._spawn = exploding_spawn
+        with self.assertRaises(RuntimeError):
+            self.worker.process(7, "pr_review")
+        self.assertEqual(self._head_branch(), self.base_branch)
 
 
 if __name__ == "__main__":
