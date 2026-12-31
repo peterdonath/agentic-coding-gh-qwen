@@ -31,11 +31,12 @@ def _handle_signal(signum, _frame) -> None:
 
 
 def reconcile(gh: GitHub, state: State, repo_cfg: RepoConfig) -> None:
-    """Recover issues left in *_in_progress by a previous crash."""
+    """Recover issues and PRs left in *_in_progress by a previous crash."""
     for stage, in_progress in stages.IN_PROGRESS.items():
         for issue in gh.list_issues_by_label(in_progress):
-            if "pull_request" in issue:
-                continue
+            # PRs are reconciled like issues: a stale PR claim would
+            # otherwise sit forever (STAGE_TO_TRIGGER resolves the PR
+            # trigger label just the same).
             number = issue["number"]
             st = state.issue_state(repo_cfg.repo, number)
             st.stale_claims += 1

@@ -65,5 +65,8 @@ agents:
   reviewer:
     # model: <strong-model-id>
     reasoning_effort: high
+  pr_review:
+    # model: <strong-model-id>        # reviews dependency PRs (agent:pr_review)
+    reasoning_effort: high
   deploy:
     reasoning_effort: low

@@ -25,6 +25,11 @@ issue created by user
        ├─ approved  → squash-merge, close issue, add agent:deploy
        └─ deadlock  → agent:human_review_needed
   → deployer stage      (runs configured deploy command)
+
+PR labeled agent:pr_review (e.g. Dependabot via dependabot.yml)
+  → pr-review agent     (reviews the diff, runs the tests on the PR head)
+       ├─ approved  → squash-merge (no deploy: deployment stays issue-driven)
+       └─ escalated → agent:human_review_needed
 ```
 
 Each stage may enter a `needs_info` state, posting questions as an issue
@@ -44,6 +49,8 @@ comment and waiting for the user to answer and restore the trigger label.
 | `agent:developer_in_progress` | service | Developer is working |
 | `agent:reviewer` | developer agent | Reviewer should review the PR |
 | `agent:reviewer_in_progress` | service | Reviewer is working |
+| `agent:pr_review` | user / Dependabot | PR-review agent should pick up the PR |
+| `agent:pr_review_in_progress` | service | PR-review agent is working (claim) |
 | `agent:deploy` | service (on merge) | Deployer should run |
 | `agent:human_review_needed` | service / any agent | Escalation; waits for a human |
 
@@ -79,6 +86,15 @@ comment and waiting for the user to answer and restore the trigger label.
 - **Reviewer requested changes** → `agent:developer` with round counter
   incremented. Round counter exceeds configured cap `X` →
   `agent:human_review_needed`.
+- **PR review approved** → the pr-review stage has no dev⇄review loop
+  (Dependabot won't respond to change requests): `approved` makes the
+  service remove `agent:pr_review_in_progress` (before the merge, so the
+  claim label can never outlive the run; restored if the merge itself
+  fails), then squash-merge with `delete_branch: true`. No issue close (a
+  merged PR leaves the open list by itself) and no deploy label —
+  deployment stays issue-driven. `escalated` goes straight to
+  `agent:human_review_needed` without burning retries; `failed`/`unknown`
+  keep the standard bounded retry path.
 - **needs_info re-pickup**: if an agent finds no new user comment since its
   question, it re-asks once, then escalates to `agent:human_review_needed`.
 
@@ -90,7 +106,16 @@ comment and waiting for the user to answer and restore the trigger label.
   issues, filtered locally by `agent:*` labels. Well within the 5,000
   req/h authenticated limit; uses `If-None-Match`/ETag where possible and
   honors `Retry-After` on 403/429.
-- **FIFO**: eligible issues processed in issue-number order, one at a time.
+- **Single pass, routed by kind**: the issues endpoint also returns PRs, so
+  one sweep covers both — items carrying `agent:pr_review` route to the
+  PR-review stage, issue triggers to the issue pipeline. A PR labeled with
+  an issue trigger (or an issue labeled `agent:pr_review`) is not picked up;
+  issue/PR numbers share one per-repo sequence, so the queue stays
+  collision-free. The deploy sweep stays issue-only (deploy triggers apply
+  to closed issues).
+- **FIFO**: eligible items processed in number order, one at a time —
+  issues and PRs interleave by number order (the shared sequence makes this
+  deterministic, not a bug).
 
 ### Worker
 
@@ -134,8 +159,11 @@ AGENT_OUTCOME: {"outcome": "done"|"needs_info"|"failed", "detail": "..."}
 ```
 
 (the reviewer stage uses `approved` / `changes_requested` and may include
-`"pr": <number>`; the PO stage may use `split` with `"issues": [...]` when it
-decomposes an epic into story issues). The worker parses the last marker from
+`"pr": <number>`; the pr-review stage uses `approved` / `escalated`; the PO
+stage may use `split` with `"issues": [...]` when it decomposes an epic into
+story issues). `escalated` is a valid kind for **any** stage: a deliberate
+"needs a human" verdict escalates immediately, without burning retries. The
+worker parses the last marker from
 the run output; a missing or unparseable marker is treated as `failed`. The
 prompt template that imposes this contract lives in the worker, so skills
 stay label-agnostic — with one exception: after an epic split the PO removes
@@ -152,8 +180,8 @@ the epic's own pipeline labels (idempotently re-cleared by the worker on the
   exhaustion or hard error, label the issue `agent:human_review_needed` with
   a diagnostic comment.
 - **Startup reconciliation**: on boot, mark orphaned `running` rows as
-  `killed`, scan for stale `*_in_progress` issues (crash leftovers), and
-  re-queue them to the trigger label — escalating to
+  `killed`, scan for stale `*_in_progress` issues **and PRs** (crash
+  leftovers), and re-queue them to the trigger label — escalating to
   `agent:human_review_needed` after `MAX_STALE_CLAIMS` repeated stale passes.
 
 ### Configuration
@@ -276,7 +304,8 @@ target repository.
 
 ## Native issue status (Backlog → In progress)
 
-When the service claims an issue (any stage), it moves the issue from
+When the service claims an issue (issue stages only — PRs have no native
+issue status), it moves the issue from
 **Backlog** to **In progress** using GitHub's native issue `status` field
 (public preview — separate from the open/closed `state` and from Projects;
 valid values: Draft, Backlog, Todo, In progress, In review, Done, Not
@@ -347,6 +376,7 @@ skills/                 Agent skills, one per pipeline stage (shared by both har
   architect/            software architecture + implementation plan
   developer/            implementation + PR
   reviewer/             PR review
+  pr-reviewer/          dependency PR review (Dependabot)
   deployer/             post-merge deployment
 .docs/                  this design documentation
 service/                orchestration service

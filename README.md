@@ -4,8 +4,9 @@ Agentic coding orchestration using GitHub issues as the work queue and
 headless coding agents as the workers. The agent harness is pluggable:
 **Qwen Code** (default) or **OpenCode**.
 
-GitHub issues drive a label-based pipeline; a polling service picks up labeled
-issues and executes each stage by invoking the agent CLI with the skills in
+GitHub issues — and Dependabot PRs carrying `agent:pr_review` — drive a
+label-based pipeline; a polling service picks up the labeled items and
+executes each stage by invoking the agent CLI with the skills in
 [`skills/`](skills/). All GitHub connectivity is outbound-only — no public
 endpoints, no GitHub Actions.
 
@@ -16,12 +17,17 @@ issue created → agent:po → agent:architect → agent:developer → agent:rev
                                                                         │ approved
                                                                         ▼
                                               squash-merge + close issue → agent:deploy
+
+PR labeled agent:pr_review (e.g. Dependabot) → pr-review agent
+                                                  ├─ approved  → squash-merge
+                                                  └─ escalated → agent:human_review_needed
 ```
 
 - **PO** ([`skills/po`](skills/po)) — clarifies and documents business requirements.
 - **Architect** ([`skills/architect`](skills/architect)) — turns requirements into a software architecture and implementation plan; may break oversized stories into subtask tracking issues.
 - **Developer** ([`skills/developer`](skills/developer)) — implements the plan and opens a PR.
 - **Reviewer** ([`skills/reviewer`](skills/reviewer)) — reviews the PR; loops with the developer up to a configurable round cap.
+- **PR Reviewer** ([`skills/pr-reviewer`](skills/pr-reviewer)) — reviews dependency PRs (Dependabot) labeled `agent:pr_review`; runs the tests on the PR head and merges on approval (no deploy — deployment stays issue-driven).
 - **Deployer** ([`skills/deployer`](skills/deployer)) — deploys after merge.
 
 Unresolved stages and deadlocks escalate to `agent:human_review_needed`.
@@ -140,3 +146,8 @@ second systemd unit (`agent-dashboard.service`) alongside `agent-service`.
 4. Watch progress in the issue comments: deliverables per stage plus a
    metrics comment (model, tokens, tool calls, timing) after every run.
    Escalations land on `agent:human_review_needed`; re-label to resume.
+5. Dependency PRs: have Dependabot add `agent:pr_review` to its PRs
+   (`labels:` under each `updates:` entry in `dependabot.yml`). The service
+   reviews each labeled PR — tests run against the PR head — and merges
+   approved ones; anything it cannot approve lands on
+   `agent:human_review_needed`.

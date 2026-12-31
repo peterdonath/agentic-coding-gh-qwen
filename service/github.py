@@ -160,10 +160,19 @@ class GitHub:
     # -- pull requests ---------------------------------------------------
 
     def list_open_prs(self) -> list[dict]:
-        resp = self._request(
-            "GET", self._repo_url("/pulls"), params={"state": "open", "per_page": 100}
-        )
-        return resp.json()
+        prs: list[dict] = []
+        page = 1
+        while True:
+            resp = self._request(
+                "GET",
+                self._repo_url("/pulls"),
+                params={"state": "open", "per_page": 100, "page": page},
+            )
+            batch = resp.json()
+            prs.extend(batch)
+            if len(batch) < 100:
+                return prs
+            page += 1
 
     def find_pr_for_issue(self, issue: int) -> int | None:
         """Find the PR whose body closes the issue, or whose head branch matches."""

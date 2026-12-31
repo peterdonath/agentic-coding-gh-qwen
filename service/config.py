@@ -8,7 +8,7 @@ from pathlib import Path
 
 import yaml
 
-STAGES = ("po", "architect", "developer", "reviewer", "deploy")
+STAGES = ("po", "architect", "developer", "reviewer", "pr_review", "deploy")
 
 # Agent harnesses that can execute the stages (see service/harness.py).
 HARNESSES = ("qwen", "opencode")
