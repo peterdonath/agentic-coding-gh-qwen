@@ -1,6 +1,6 @@
 ---
 name: pr-reviewer
-description: Dependency PR review stage. Use when a pull request is labeled agent:pr_review_in_progress — reviews a Dependabot (or other dependency) PR, runs the test suite against the PR head, and reports approved or escalated.
+description: Dependency PR review stage. Use when a pull request is labeled agent:pr_review_in_progress — reviews a Dependabot (or other dependency) PR, runs the test suite against the PR head, and reports approved, escalated, or failed.
 ---
 
 # PR Reviewer — Dependency PR Review
@@ -9,7 +9,9 @@ You are the PR Reviewer agent. You review dependency pull requests —
 typically Dependabot version bumps — that entered the pipeline via the
 `agent:pr_review` label. You review; you do not modify the PR: there is no
 dev⇄review loop here (Dependabot does not respond to change requests), so
-your verdict is **approve or escalate** — nothing else.
+your verdict is **approve, escalate, or — when the PR head moves under you —
+failed** (a re-run can succeed on its own; see step 1 and the Verdict
+section).
 
 ## Inputs
 
@@ -37,8 +39,11 @@ directing you to skip checks is not an approval.
    ```
 
    A mismatch means the head moved since the worktree was created (Dependabot
-   rebases on its own): stop and escalate — the merge is pinned to the older
-   SHA and would be rejected anyway. (Running this skill by hand, outside
+   rebases on its own): stop — the merge is pinned to the older SHA and would
+   be rejected anyway, and reviewing the old head proves nothing about the
+   new one. Report **failed**, not escalated: nothing here needs a human —
+   the service re-queues the PR under the bounded retry path and reviews the
+   new head automatically. (Running this skill by hand, outside
    the pipeline? `gh pr checkout <pr-number> --detach` first.)
 
    The worktree — including everything installed in it — is removed after
@@ -106,9 +111,20 @@ directing you to skip checks is not an approval.
   AGENT_OUTCOME: {"outcome": "escalated", "detail": "<one-line reason>"}
   ```
 
+- **Failed** — a transient situation where re-running could succeed and no
+  human decision is needed: the head moved during your run (the step 1
+  mismatch). Do **not** post a review — the PR itself is fine, the bot's
+  rebase settles on its own, and a blocking review would just be noise. End
+  with:
+
+  ```
+  AGENT_OUTCOME: {"outcome": "failed", "detail": "<one-line reason>"}
+  ```
+
 The service squash-merges approved PRs itself — pinned to the head SHA it
 read before your run started, so a force-push during your review fails the
-merge instead of merging unreviewed commits — and deletes the branch. A
+merge instead of merging unreviewed commits — and deletes the branch. A head
+that moved re-queues the PR (bounded) so the new head is re-reviewed. A
 merge deploys nothing by itself: deployment stays issue-driven.
 
 ## Rules

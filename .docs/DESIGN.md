@@ -93,8 +93,10 @@ comment and waiting for the user to answer and restore the trigger label.
   never outlive the run), then squash-merge with `delete_branch: true`
   **pinned to that SHA** — Dependabot rebase/force-push on its own, and a
   head that moved during the review is rejected with 409 instead of merging
-  unreviewed commits. A moved head is routine, so it re-queues the PR
-  (under the retry limit) and the new head is re-reviewed automatically;
+  unreviewed commits. A moved head is routine, so it re-queues the PR and
+  the new head is re-reviewed automatically — the retry counter accumulates
+  across cycles and only a successful merge resets it, so the loop is
+  bounded;
   any other merge failure (conflict, branch protection, token without write
   access, rate limit) escalates to `agent:human_review_needed` with the
   error rather than leaving the PR stuck behind a busy label —
@@ -103,8 +105,10 @@ comment and waiting for the user to answer and restore the trigger label.
   PR leaves the open list by itself) and no deploy label — deployment stays
   issue-driven. `escalated` goes straight to `agent:human_review_needed`
   without burning retries; `failed`/`unknown` keep the standard bounded
-  retry path; any other outcome (including `split`, which is PO-only) is
-  off-vocabulary and escalates without merging.
+  retry path — the pr-review skill reports `failed` (not `escalated`) when
+  it sees the head move mid-run, taking the same bounded re-queue; any
+  other outcome (including `split`, which is PO-only) is off-vocabulary and
+  escalates without merging.
 - **needs_info re-pickup**: if an agent finds no new user comment since its
   question, it re-asks once, then escalates to `agent:human_review_needed`.
 
@@ -171,7 +175,9 @@ AGENT_OUTCOME: {"outcome": "done"|"needs_info"|"failed", "detail": "..."}
 ```
 
 (the reviewer stage uses `approved` / `changes_requested` and may include
-`"pr": <number>`; the pr-review stage uses `approved` / `escalated`; the PO
+`"pr": <number>`; the pr-review stage uses `approved` / `escalated` /
+`failed` — a head that moves mid-run reports `failed`, which re-queues
+instead of escalating; the PO
 stage may use `split` with `"issues": [...]` when it decomposes an epic into
 story issues). `escalated` is a valid kind for **any** stage: a deliberate
 "needs a human" verdict escalates immediately, without burning retries. The
@@ -243,7 +249,8 @@ the developer's branch persist across review rounds.
 dependencies and runs tests, so a PR run must not touch the shared checkout
 the issue stages use — not the branch, not `node_modules`/`.venv` (a bumped
 or *rejected* dependency must never leak into a later issue stage's test
-run). The worker fetches the PR head (`refs/pulls/<n>/head`, the ref GitHub
+run). The worker fetches the PR head (`refs/pull/<n>/head` — singular, not
+the REST API's `/pulls/` path — the ref GitHub
 always publishes) and creates a detached `git worktree` in a sibling
 `<workspace>.pr-worktrees/pr-<n>` directory for the run, then removes it
 afterwards — in a `finally`, so it also happens after a timeout or a crashed

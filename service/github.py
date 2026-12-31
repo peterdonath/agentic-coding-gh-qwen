@@ -54,16 +54,20 @@ class GitHub:
     def _is_rate_limited(resp: httpx.Response) -> bool:
         """Distinguish a rate-limit response from a hard error.
 
-        A 403 without rate-limit headers is a permission problem (e.g. a
+        A 403 without rate-limit markers is a permission problem (e.g. a
         fine-grained token missing Contents: write): sleeping and retrying
         cannot fix it, the single worker would stall for minutes, and the
-        error message must not blame the rate limit. GitHub's rate-limit
-        responses always carry Retry-After (secondary limits) or
-        X-RateLimit-Remaining: 0 (primary limit).
+        error message must not blame the rate limit. Markers: 429 (always
+        rate limiting), Retry-After (secondary limit), X-RateLimit-Remaining: 0
+        (primary limit) — or a body that says "rate limit" explicitly:
+        secondary limits do not always carry Retry-After, and GitHub's
+        abuse-rate-limit message names the limit itself.
         """
         if resp.status_code == 429:
             return True
-        return "Retry-After" in resp.headers or resp.headers.get("X-RateLimit-Remaining") == "0"
+        if "Retry-After" in resp.headers or resp.headers.get("X-RateLimit-Remaining") == "0":
+            return True
+        return "rate limit" in resp.text.lower()
 
     @staticmethod
     def _retry_delay(resp: httpx.Response) -> float:

@@ -61,7 +61,17 @@ def default_branch(path: Path) -> str | None:
 
 
 def pr_worktrees_dir(workspace: Path) -> Path:
-    """Dedicated sibling directory holding the per-PR review worktrees."""
+    """Dedicated sibling directory holding the per-PR review worktrees.
+
+    Resolves `workspace` first: with a relative path (the default
+    `clone_root: workspaces` is relative) the two interpretations of a
+    relative worktree path split — `git worktree add <path>` resolves it
+    against the workspace it runs in, while `mkdir`, `exists()` and
+    `Popen(cwd=...)` resolve it against the service's cwd — so the
+    worktree would land inside the workspace and the run would crash on a
+    nonexistent cwd.
+    """
+    workspace = workspace.resolve()
     return workspace.parent / f"{workspace.name}.pr-worktrees"
 
 
@@ -84,9 +94,12 @@ def make_pr_worktree(workspace: Path, pr: int) -> Path:
     _git(["-C", str(workspace), "worktree", "prune"])
     pr_worktrees_dir(workspace).mkdir(parents=True, exist_ok=True)
     # The head commit may not exist locally: fetch the PR head ref GitHub
-    # always publishes (the same commit as the API's headRefOid).
+    # always publishes (the same commit as the API's headRefOid). The git
+    # ref is refs/pull/<n>/head — SINGULAR; /pulls/ (plural) is the REST
+    # API path, not a git ref, and fetching it fails with "couldn't find
+    # remote ref".
     rc, _out, err = _git(
-        ["-C", str(workspace), "fetch", "--quiet", "origin", f"refs/pulls/{pr}/head"]
+        ["-C", str(workspace), "fetch", "--quiet", "origin", f"refs/pull/{pr}/head"]
     )
     if rc != 0:
         raise RuntimeError(f"could not fetch the head of PR #{pr}: {err[:300]}")
