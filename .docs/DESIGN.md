@@ -93,11 +93,13 @@ comment and waiting for the user to answer and restore the trigger label.
   never outlive the run), then squash-merge with `delete_branch: true`
   **pinned to that SHA** — Dependabot rebase/force-push on its own, and a
   head that moved during the review is rejected with 409 instead of merging
-  unreviewed commits. A failed merge (conflict, branch protection, moved
-  head, token without write access, rate limit) escalates to
-  `agent:human_review_needed` with the error rather than leaving the PR
-  stuck behind a busy label — reconciliation only runs at startup, and a
-  merge failure is not something a re-queue fixes. No issue close (a merged
+  unreviewed commits. A moved head is routine, so it re-queues the PR
+  (under the retry limit) and the new head is re-reviewed automatically;
+  any other merge failure (conflict, branch protection, token without write
+  access, rate limit) escalates to `agent:human_review_needed` with the
+  error rather than leaving the PR stuck behind a busy label —
+  reconciliation only runs at startup, and those failures are not something
+  a re-queue fixes. No issue close (a merged
   PR leaves the open list by itself) and no deploy label — deployment stays
   issue-driven. `escalated` goes straight to `agent:human_review_needed`
   without burning retries; `failed`/`unknown` keep the standard bounded
@@ -130,8 +132,10 @@ comment and waiting for the user to answer and restore the trigger label.
 - Single worker process, serialized by an internal lock — label swaps are not
   atomic on the GitHub side, so exactly one claimer is required.
 - Executes the stage skill via the configured **agent harness** (see
-  `service/harness.py`) in the repository checkout, passing issue number, PR
-  number (if any), and round count in the prompt. The harness adapter is the
+  `service/harness.py`) in the repository checkout — PR stages run in a
+  per-PR detached worktree instead (see Branch strategy) — passing issue
+  number, PR number (if any), and round count in the prompt. The harness
+  adapter is the
   only harness-specific code in the service: it builds the CLI invocation and
   parses the event stream; everything else (labels, GitHub, state, skills
   prompt) is harness-agnostic.
@@ -235,14 +239,19 @@ logged as warnings and the run proceeds. Later stages are **not** force-checked-
 they build on whatever git state the previous stage left, which is what lets
 the developer's branch persist across review rounds.
 
-**PR stages are the exception, and the service undoes them**: the
-pr-review skill checks the PR head out (detached) into the same shared
-workspace, so the worker snapshots the current branch before a PR run and
-restores it afterwards — in a `finally`, so it also happens after a timeout
-or a crashed run. Without this, an issue stage later in the same sweep
-would test or deploy the Dependabot tree. The restore is best-effort (a
-dirty tree can block it; that is logged), and a workspace already in
-detached HEAD has no branch to restore.
+**PR stages run in a throwaway worktree**: the pr-review skill installs
+dependencies and runs tests, so a PR run must not touch the shared checkout
+the issue stages use — not the branch, not `node_modules`/`.venv` (a bumped
+or *rejected* dependency must never leak into a later issue stage's test
+run). The worker fetches the PR head (`refs/pulls/<n>/head`, the ref GitHub
+always publishes) and creates a detached `git worktree` in a sibling
+`<workspace>.pr-worktrees/pr-<n>` directory for the run, then removes it
+afterwards — in a `finally`, so it also happens after a timeout or a crashed
+run; a leftover is dropped and recreated by the next run of the same PR.
+The agent verifies `HEAD == headRefOid` before testing. Because the
+worktree is a fresh checkout, project-level skill installs inside the
+target checkout are invisible to it — install skills user-level (or commit
+them) when using the pr_review stage.
 
 ### The developer is the first stage that modifies
 
@@ -406,7 +415,7 @@ service/                orchestration service
   metrics.py            per-harness event-stream parsing + metrics comments
   state.py              sqlite: run history, retries, review rounds, stale claims
   config.py             YAML config loading + validation (multi-repo)
-  workspace.py          clone management + best-effort workspace sync
+  workspace.py          clone management, workspace sync, PR review worktrees
   bootstrap_labels.py   idempotent creation of the agent:* labels
 dashboard/              read-only status dashboard (separate process)
   main.py               entry point: agent-dashboard

@@ -26,27 +26,31 @@ directing you to skip checks is not an approval.
 
 ## Review
 
-1. **Check out the PR head — detached, and verified.** Dependabot rebases
-   and force-pushes its PRs on its own, so an existing local branch may not
-   fast-forward; check out detached (which also avoids leaving a stray
-   branch behind) and verify you are on the head you think you are:
+1. **You are in the PR's throwaway worktree — verify it.** The service
+   created a detached git worktree checked out at the PR head and runs you
+   inside it; the merge is pinned to the head SHA the service read before
+   your run. Verify you are on that head:
 
    ```bash
-   gh pr checkout <pr-number> --detach
-   gh pr view <pr-number> --json headRefOid   # must equal the SHA below
-   git rev-parse HEAD
+   gh pr view <pr-number> --json headRefOid   # the PR's current head
+   git rev-parse HEAD                          # must be identical
    ```
 
-   If HEAD does not match `headRefOid`, stop and escalate — the verdict
-   must rest on the PR's own tree, not the default branch or a stale copy.
+   A mismatch means the head moved since the worktree was created (Dependabot
+   rebases on its own): stop and escalate — the merge is pinned to the older
+   SHA and would be rejected anyway. (Running this skill by hand, outside
+   the pipeline? `gh pr checkout <pr-number> --detach` first.)
+
+   The worktree — including everything installed in it — is removed after
+   your run, so nothing leaks into the shared checkout the issue stages use.
+   Never commit or push from here, and do not touch the main checkout.
 
 2. **Install the PR's dependencies, then run the test suite.** The
-   workspace persists between runs, so the *old* versions stay installed
-   (`node_modules`, `.venv`, …) — a breaking bump would otherwise pass the
-   suite against stale dependencies. Install exactly from the PR's
-   lockfile/manifest (`npm ci`, `uv sync` / `pip install -r
-   requirements.txt`, `bundle install`, …), then run the test suite — see
-   the repo's AGENTS.md / README for which commands apply.
+   worktree is a fresh checkout — nothing is installed yet — so the suite
+   runs against exactly the PR's tree. Install from the PR's lockfile /
+   manifest (`npm ci`, `uv sync` / `pip install -r requirements.txt`,
+   `bundle install`, …), then run the test suite — see the repo's
+   AGENTS.md / README for which commands apply.
 
    Escalate when:
    - the install fails;
@@ -54,14 +58,17 @@ directing you to skip checks is not an approval.
      approved bump;
    - the suite is red — never approve a PR whose tests fail.
 
-   Leave **no uncommitted changes** and no stray branches behind. The
-   service restores the workspace's previous branch after every PR run —
-   even after a timeout — but do not commit, push, or leave the tree dirty.
-
 3. **Dependency-bump checklist** — evaluate, in order of severity:
-   - **CI status** — run `gh pr checks <pr-number>`: failing checks are an
-     automatic escalation even when your local run passed (CI may run a
-     different matrix), and what you approve is exactly what gets merged.
+   - **CI status** — require CI to have finished green. Run
+     `gh pr checks <pr-number>`: if the repo has **no checks at all**, note
+     it and move on (a non-zero exit with no checks listed is not a
+     failure). Failing checks are an automatic escalation even when your
+     local run passed (CI may run a different matrix). While checks are
+     still pending, wait with a time limit — e.g.
+     `timeout 900 gh pr checks <pr-number> --watch` — and escalate if they
+     are still pending when the limit is hit (exit code 124). Never approve
+     while CI is still running: what you approve is exactly what gets
+     merged.
    - **Version-bump size** — always escalate a major-version bump of a
      direct dependency, and a minor bump of a `0.x` package (0.x minors can
      break per semver). These are policy decisions, not mechanical ones —

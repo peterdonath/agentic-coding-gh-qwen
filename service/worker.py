@@ -18,7 +18,7 @@ from .github import GitHub, RateLimitExceeded
 from .harness import get_harness
 from .metrics import render_metrics_comment
 from .state import IssueState, State
-from .workspace import current_branch, restore_branch, sync_workspace
+from .workspace import make_pr_worktree, remove_pr_worktree, sync_workspace
 
 log = logging.getLogger(__name__)
 
@@ -80,11 +80,22 @@ class Worker:
         # in. Without a SHA there is nothing safe to merge: take the bounded
         # retry path instead of launching the agent.
         reviewed_sha: str | None = None
+        worktree: Path | None = None
         if stage in stages.PR_STAGES:
             try:
                 reviewed_sha = self._pr_head_sha(issue)
             except (RuntimeError, RateLimitExceeded) as exc:
                 self._fail_stage(issue, stage, st, f"could not read the PR head: {exc}")
+                return
+            # Review in a throwaway, detached worktree at the PR head: the
+            # stage installs dependencies and runs tests, and none of that —
+            # not the branch state, not node_modules/.venv — may leak into
+            # the shared workspace the issue stages use. Removed after the
+            # run, including after a timeout or a crashed run.
+            try:
+                worktree = make_pr_worktree(self.workspace_dir, issue)
+            except RuntimeError as exc:
+                self._fail_stage(issue, stage, st, f"could not create the PR worktree: {exc}")
                 return
 
         # The same 1-based round the reviewer prompt announces, persisted on
@@ -96,16 +107,13 @@ class Worker:
         )
         log.info("%s#%s: running stage %s (run %s)", self.repo.repo, issue, stage, run_id)
 
-        # PR stages check the PR head out into the shared workspace; snapshot
-        # where we were and restore it afterwards — in a finally, so it also
-        # happens after a timeout or a crashed run — otherwise issue stages
-        # later in the same sweep would test or deploy the Dependabot tree.
-        restore_to = current_branch(self.workspace_dir) if stage in stages.PR_STAGES else None
         try:
-            outcome, run_metrics, log_path, timed_out = self._run_agent(issue, stage, st, run_id)
+            outcome, run_metrics, log_path, timed_out = self._run_agent(
+                issue, stage, st, run_id, work_dir=worktree
+            )
         finally:
-            if restore_to is not None:
-                restore_branch(self.workspace_dir, restore_to)
+            if worktree is not None:
+                remove_pr_worktree(self.workspace_dir, issue)
 
         success = outcome.kind in ("done", "approved", "changes_requested", "split")
         self.state.finish_run(
@@ -178,7 +186,12 @@ class Worker:
     # -- agent execution ----------------------------------------------------
 
     def _run_agent(
-        self, issue: int, stage: str, st: IssueState, run_id: int
+        self,
+        issue: int,
+        stage: str,
+        st: IssueState,
+        run_id: int,
+        work_dir: Path | None = None,
     ) -> tuple[stages.Outcome, "object | None", Path, bool]:
         agent_cfg = self.cfg.agent_config(stage)
         prompt = self._build_prompt(issue, stage, st)
@@ -201,7 +214,7 @@ class Worker:
         self.state.set_run_log_path(run_id, str(log_path))
         log.info("%s#%s: launching: %s", self.repo.repo, issue, " ".join(cmd[:3]) + " ...")
 
-        output, timed_out, returncode = self._spawn(cmd, log_path)
+        output, timed_out, returncode = self._spawn(cmd, log_path, cwd=work_dir)
         text, run_metrics = harness.parse_output(output)
         if run_metrics is not None and not run_metrics.model and agent_cfg.model:
             # The opencode event stream carries no model name; the configured
@@ -309,18 +322,22 @@ class Worker:
             f'  AGENT_OUTCOME: {{"outcome": <one of: {outcomes}>}}\n'
         )
 
-    def _spawn(self, cmd: list[str], log_path: Path) -> tuple[str, bool, int | None]:
+    def _spawn(
+        self, cmd: list[str], log_path: Path, cwd: Path | None = None
+    ) -> tuple[str, bool, int | None]:
         """Run the agent, streaming stdout+stderr to the log file.
 
-        Returns (output, timed_out, returncode). The exit status matters: a
-        CLI-level failure (bad flags, auth error printed as plain text) emits
-        no structured error event and no outcome marker, and the caller maps
-        it to a `failed` outcome so the reason reaches the retry log.
+        `cwd` overrides the workspace directory (PR stages run in their
+        throwaway worktree). Returns (output, timed_out, returncode). The
+        exit status matters: a CLI-level failure (bad flags, auth error
+        printed as plain text) emits no structured error event and no
+        outcome marker, and the caller maps it to a `failed` outcome so the
+        reason reaches the retry log.
         """
         with log_path.open("w") as fh:
             proc = subprocess.Popen(
                 cmd,
-                cwd=str(self.workspace_dir),
+                cwd=str(cwd) if cwd is not None else str(self.workspace_dir),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
@@ -516,6 +533,21 @@ class Worker:
                  issue, st.review_round, self.cfg.max_review_rounds)
         self._swap(issue, in_progress, stages.STAGE_TO_TRIGGER["developer"])
 
+    def _head_moved(self, pr: int, reviewed_sha: str | None) -> bool:
+        """Whether the PR head changed under us since the review started.
+
+        Best-effort: an unreadable head — or nothing pinned — is treated as
+        "not moved", so a genuine merge failure still escalates rather than
+        looping.
+        """
+        if not reviewed_sha:
+            return False
+        try:
+            current = (self.gh.get_pr(pr).get("head") or {}).get("sha")
+        except (RuntimeError, RateLimitExceeded):
+            return False
+        return bool(current) and current != reviewed_sha
+
     def _after_pr_review(
         self,
         pr: int,
@@ -530,9 +562,11 @@ class Worker:
         `escalated` is already handled generically in _transition. `approved`
         merges pinned to `reviewed_sha` (the head read before the agent
         launched): a force-push during the run makes GitHub reject the merge
-        with 409 instead of merging unreviewed commits. Anything else
-        reaching here is off-vocabulary and escalates rather than guessing —
-        what gets merged is exactly what was reviewed.
+        with 409 instead of merging unreviewed commits. A moved head is
+        routine for Dependabot, so it re-queues within the retry limit and
+        the new head is re-reviewed; any other merge failure escalates.
+        Anything else reaching here is off-vocabulary and escalates rather
+        than guessing — what gets merged is exactly what was reviewed.
         """
         in_progress = stages.IN_PROGRESS["pr_review"]
 
@@ -544,14 +578,25 @@ class Worker:
             # run. A failed merge — conflict, branch protection, moved head,
             # token without write access, rate limit — must not leave the PR
             # stuck behind a busy label (reconciliation only runs at
-            # startup), so escalate with the error instead. RateLimitExceeded
-            # is not a RuntimeError; it has to be listed explicitly or it
-            # would escape to main and kill the service.
+            # startup): a moved head re-queues for re-review, anything else
+            # escalates with the error. RateLimitExceeded is not a
+            # RuntimeError; it has to be listed explicitly or it would escape
+            # to main and kill the service.
             self.gh.remove_label(pr, in_progress)
             try:
                 self.gh.merge_pr(pr, sha=reviewed_sha)
             except (RuntimeError, RateLimitExceeded) as exc:
-                self._escalate(pr, "pr_review", f"squash-merge failed: {exc}")
+                if self._head_moved(pr, reviewed_sha):
+                    # Routine Dependabot rebase/force-push: re-review the
+                    # new head automatically, under the retry limit, instead
+                    # of burning a human on something the bot settles on its
+                    # own.
+                    self._fail_stage(
+                        pr, "pr_review", st,
+                        f"PR head moved during review; re-queueing: {exc}",
+                    )
+                else:
+                    self._escalate(pr, "pr_review", f"squash-merge failed: {exc}")
                 return
             # No close: a merged PR leaves the open list by itself. No deploy
             # label: deployment stays issue-driven (v1 ends at the merge).

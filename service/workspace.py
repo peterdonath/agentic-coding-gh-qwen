@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -59,23 +60,60 @@ def default_branch(path: Path) -> str | None:
     return None
 
 
-def current_branch(path: Path) -> str | None:
-    """The branch HEAD points at; None when detached or unresolvable."""
-    rc, out, _err = _git(["-C", str(path), "symbolic-ref", "--short", "HEAD"])
-    return out if rc == 0 and out else None
+def pr_worktrees_dir(workspace: Path) -> Path:
+    """Dedicated sibling directory holding the per-PR review worktrees."""
+    return workspace.parent / f"{workspace.name}.pr-worktrees"
 
 
-def restore_branch(path: Path, branch: str) -> None:
-    """Best-effort: check `branch` out again. Never raises.
+def make_pr_worktree(workspace: Path, pr: int) -> Path:
+    """Create a detached worktree at the PR head for an isolated PR run.
 
-    PR-stage runs check the PR head out into the shared workspace; the worker
-    restores the pre-run branch afterwards (even after a timeout or a crashed
-    run) so issue stages later in the sweep don't inherit the PR's tree. A
-    dirty tree can make the checkout fail — that is logged, not raised.
+    The pr_review stage installs dependencies and runs tests in this
+    throwaway checkout; it is removed afterwards (remove_pr_worktree), so
+    neither branch state nor installed versions (node_modules/.venv/...)
+    leak into the shared workspace the issue stages use. Raises
+    RuntimeError when the worktree cannot be created — callers take the
+    bounded retry path.
     """
-    rc, _out, err = _git(["-C", str(path), "checkout", branch])
+    path = pr_worktrees_dir(workspace) / f"pr-{pr}"
+    # A leftover from a crashed run must not block (or collide with) this
+    # one: drop it first, then clean dangling registrations.
+    if path.exists():
+        _git(["-C", str(workspace), "worktree", "remove", "--force", str(path)])
+        shutil.rmtree(path, ignore_errors=True)
+    _git(["-C", str(workspace), "worktree", "prune"])
+    pr_worktrees_dir(workspace).mkdir(parents=True, exist_ok=True)
+    # The head commit may not exist locally: fetch the PR head ref GitHub
+    # always publishes (the same commit as the API's headRefOid).
+    rc, _out, err = _git(
+        ["-C", str(workspace), "fetch", "--quiet", "origin", f"refs/pulls/{pr}/head"]
+    )
     if rc != 0:
-        log.warning("could not restore branch %s in %s: %s", branch, path, err[:200])
+        raise RuntimeError(f"could not fetch the head of PR #{pr}: {err[:300]}")
+    rc, _out, err = _git(
+        ["-C", str(workspace), "worktree", "add", "--detach", str(path), "FETCH_HEAD"]
+    )
+    if rc != 0:
+        raise RuntimeError(f"could not create the worktree for PR #{pr}: {err[:300]}")
+    return path
+
+
+def remove_pr_worktree(workspace: Path, pr: int) -> None:
+    """Best-effort: remove a PR's worktree, installs and all. Never raises.
+
+    Called after every PR run — including after timeouts and crashed runs
+    (the worker calls it from a finally). A leftover is harmless: the next
+    run for the same PR drops it before creating a new one.
+    """
+    path = pr_worktrees_dir(workspace) / f"pr-{pr}"
+    if not path.exists():
+        return
+    rc, _out, err = _git(["-C", str(workspace), "worktree", "remove", "--force", str(path)])
+    if rc != 0:
+        log.warning("could not remove the PR worktree %s: %s", path, err[:200])
+    if path.exists():
+        shutil.rmtree(path, ignore_errors=True)
+    _git(["-C", str(workspace), "worktree", "prune"])
 
 
 def sync_workspace(path: Path) -> None:

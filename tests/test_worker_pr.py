@@ -4,12 +4,13 @@ The pr_review stage runs on PR numbers: the prompt says "pull request" and
 offers approved | escalated; the native issue status is skipped for PR
 stages; `approved` squash-merges — pinned to the head SHA read before the
 agent launched, so a force-push during the run cannot merge unreviewed
-commits — with no issue close and no deploy label (v1 ends at the merge);
-a failed merge (or a rate-limited one) escalates instead of leaving the PR
-stuck behind a busy label; `escalated` goes straight to human review without
-burning retries — for any stage; `failed`/`unknown` keep the bounded retry
-path; PR runs restore the workspace's previous branch afterwards, even when
-the run raises.
+commits (a moved head re-queues for re-review; any other merge failure
+escalates instead of leaving the PR stuck behind a busy label); `escalated`
+goes straight to human review without burning retries — for any stage;
+`failed`/`unknown` keep the bounded retry path; PR runs happen in a
+throwaway detached worktree at the PR head, removed after the run even when
+it raises, so neither branch state nor installed dependencies leak into the
+shared workspace.
 
 Run from the repo root:  python -m unittest discover -v
 """
@@ -26,6 +27,39 @@ from service.config import Config, RepoConfig
 from service.github import RateLimitExceeded
 from service.state import IssueState, State
 from service.worker import Worker
+from service.workspace import make_pr_worktree
+
+
+def _git(args: list[str], cwd: Path) -> str:
+    proc = subprocess.run(("git", *args), cwd=cwd, check=True, capture_output=True, text=True)
+    return proc.stdout.strip()
+
+
+_IDENT = ("-c", "user.name=t", "-c", "user.email=t@e")
+
+
+def _init_git_repo(root: Path) -> tuple[Path, str, str]:
+    """Bare origin + workspace clone + a PR head ref, for the worktree tests.
+
+    Mirrors GitHub: the "PR" is a branch published as `refs/pulls/7/head`
+    (the ref make_pr_worktree fetches). Returns (workspace, default_branch,
+    pr_head_sha).
+    """
+    remote = root / "remote.git"
+    _git(["init", "-q", "--bare", str(remote)], root)
+    ws = root / "ws"
+    ws.mkdir()
+    _git(["init", "-q"], ws)
+    _git([*_IDENT, "commit", "-q", "--allow-empty", "-m", "init"], ws)
+    _git(["remote", "add", "origin", str(remote)], ws)
+    _git(["push", "-q", "origin", "HEAD"], ws)
+    default_branch = _git(["symbolic-ref", "--short", "HEAD"], ws)
+    _git(["checkout", "-q", "-b", "dependabot/bump"], ws)
+    _git([*_IDENT, "commit", "-q", "--allow-empty", "-m", "bump"], ws)
+    head_sha = _git(["rev-parse", "HEAD"], ws)
+    _git(["push", "-q", "origin", "HEAD:refs/pulls/7/head"], ws)
+    _git(["checkout", "-q", default_branch], ws)
+    return ws, default_branch, head_sha
 
 
 class StubGitHub:
@@ -84,15 +118,18 @@ class TestWorkerPR(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory(prefix="worker-pr-test-")
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
+        # A real git repo (with origin + a PR head ref): process() creates
+        # the review worktree from it.
+        self.ws, self.default_branch, self.head_sha = _init_git_repo(self.root)
         self.cfg = Config(
-            repositories=[RepoConfig(repo="o/r", workspace=str(self.root))],
+            repositories=[RepoConfig(repo="o/r", workspace=str(self.ws))],
             runs_dir=str(self.root / "runs"),
         )
         self.state = State(str(self.root / "state.db"))
         self.addCleanup(self.state.close)
         self.repo = self.cfg.repositories[0]
         self.gh = StubGitHub()
-        self.worker = Worker(self.cfg, self.gh, self.state, self.repo, self.root)
+        self.worker = Worker(self.cfg, self.gh, self.state, self.repo, self.ws)
 
     def _stub_spawn(self, outcome_line: str):
         # No CLI launch: feed the outcome parser a synthetic final line
@@ -101,8 +138,8 @@ class TestWorkerPR(unittest.TestCase):
         self.spawn_calls: list = []
         calls = self.spawn_calls
 
-        def fake(cmd, log_path):
-            calls.append(cmd)
+        def fake(cmd, log_path, cwd=None):
+            calls.append((cmd, cwd))
             return (outcome_line, False, 0)
 
         self.worker._spawn = fake
@@ -195,6 +232,35 @@ class TestWorkerPR(unittest.TestCase):
         )
         self.assertTrue(self.gh.has(("add_label", 7, stages.HUMAN_REVIEW)))
         self.assertFalse(self.gh.has(("add_label", 7, "agent:pr_review_in_progress")))
+
+    def test_transition_head_moved_requeues_for_re_review(self):
+        # A 409 because the head moved is routine for Dependabot (it
+        # rebases after other merges): re-queue within the retry limit so
+        # the new head is re-reviewed automatically, instead of burning a
+        # human on something the bot settles on its own.
+        self.gh.merge_fails = True
+        self.gh.head_sha = "moved999"  # what the post-merge head read returns
+        st = IssueState(repo="o/r", issue=7)
+        self.worker._transition(
+            7, "pr_review", stages.Outcome(kind="approved"), st, False,
+            reviewed_sha="abc123",
+        )
+        self.assertEqual(st.retries, 1)
+        self.assertTrue(self.gh.has(("add_label", 7, "agent:pr_review")))  # re-queued
+        self.assertFalse(self.gh.has(("add_label", 7, stages.HUMAN_REVIEW)))
+
+    def test_transition_merge_failure_without_head_move_escalates(self):
+        # Same failed merge, head unchanged (conflict, branch protection,
+        # permissions): escalate — a re-queue would just fail the same way.
+        self.gh.merge_fails = True
+        self.gh.head_sha = "abc123"  # unchanged since the review started
+        st = IssueState(repo="o/r", issue=7)
+        self.worker._transition(
+            7, "pr_review", stages.Outcome(kind="approved"), st, False,
+            reviewed_sha="abc123",
+        )
+        self.assertTrue(self.gh.has(("add_label", 7, stages.HUMAN_REVIEW)))
+        self.assertFalse(self.gh.has(("add_label", 7, "agent:pr_review")))
 
     def test_transition_split_from_pr_review_escalates_instead_of_quitting(self):
         # `split` is the PO's epic outcome. Handled before the PR branch it
@@ -301,23 +367,18 @@ class TestWorkerPR(unittest.TestCase):
         self.assertEqual(outcome.detail, "x")
 
 
-class TestWorkerPRWorkspaceRestore(unittest.TestCase):
-    """PR runs check the PR head out into the shared workspace; the worker
-    must restore the pre-run branch afterwards — even after a timeout or a
-    crashed run — so issue stages later in the same sweep don't test or
-    deploy the Dependabot tree."""
+class TestWorkerPRWorktree(unittest.TestCase):
+    """PR runs happen in a throwaway detached worktree at the PR head:
+    neither the branch state nor the installed dependencies (node_modules,
+    .venv, ...) may leak into the shared workspace the issue stages use —
+    including after a timeout or a crashed run."""
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="worker-pr-ws-")
+        self.tmp = tempfile.TemporaryDirectory(prefix="worker-pr-wt-")
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
-        self.ws = self.root / "ws"
-        self.ws.mkdir()
-        self._git("init", "-q")
-        self._git("-c", "user.name=t", "-c", "user.email=t@e",
-                  "commit", "-q", "--allow-empty", "-m", "init")
-        self.base_branch = self._git_out("symbolic-ref", "--short", "HEAD")
-        self._git("branch", "pr-head")  # the "PR" branch the skill checks out
+        self.ws, self.default_branch, self.head_sha = _init_git_repo(self.root)
+        self.wt_dir = self.ws.parent / f"{self.ws.name}.pr-worktrees" / "pr-7"
         self.cfg = Config(
             repositories=[RepoConfig(repo="o/r", workspace=str(self.ws))],
             runs_dir=str(self.root / "runs"),
@@ -326,47 +387,60 @@ class TestWorkerPRWorkspaceRestore(unittest.TestCase):
         self.addCleanup(self.state.close)
         self.repo = self.cfg.repositories[0]
         self.gh = StubGitHub()
+        self.gh.head_sha = self.head_sha
         self.worker = Worker(self.cfg, self.gh, self.state, self.repo, self.ws)
 
-    def _git(self, *args):
-        subprocess.run(("git", *args), cwd=self.ws, check=True,
-                       capture_output=True, text=True)
-
-    def _git_out(self, *args):
-        proc = subprocess.run(("git", *args), cwd=self.ws, check=True,
-                              capture_output=True, text=True)
+    def _head_branch(self):
+        proc = subprocess.run(("git", "symbolic-ref", "--short", "HEAD"),
+                              cwd=self.ws, capture_output=True, text=True)
         return proc.stdout.strip()
 
-    def _head_branch(self):
-        return self._git_out("symbolic-ref", "--short", "HEAD")
+    def test_agent_runs_in_worktree_at_pr_head_and_workspace_untouched(self):
+        seen: dict = {}
 
-    def test_branch_restored_after_an_approved_run(self):
-        self.gh.head_sha = "abc123"
-
-        def spawn_on_pr_branch(cmd, log_path):
-            # Simulate the skill: leave the workspace on the PR head.
-            self._git("checkout", "-q", "pr-head")
+        def spawn(cmd, log_path, cwd=None):
+            seen["cwd"] = Path(cwd)
+            seen["head"] = subprocess.run(
+                ("git", "rev-parse", "HEAD"), cwd=cwd, capture_output=True, text=True
+            ).stdout.strip()
+            # Simulate the skill's install: artifacts inside the worktree.
+            (cwd / "node_modules").mkdir()
             return ('AGENT_OUTCOME: {"outcome": "approved"}', False, 0)
 
-        self.worker._spawn = spawn_on_pr_branch
+        self.worker._spawn = spawn
         self.worker.process(7, "pr_review")
-        self.assertEqual(self._head_branch(), self.base_branch)
-        self.assertTrue(self.gh.has(("merge_pr", 7, "abc123")))
 
-    def test_branch_restored_even_when_the_run_raises(self):
-        # Timeout/crash semantics: the restore lives in a finally, so it
-        # runs before the error propagates — the item's sweep neighbour
-        # never inherits the PR tree.
-        self.gh.head_sha = "abc123"
+        self.assertEqual(seen["head"], self.head_sha)  # on the PR head
+        self.assertEqual(seen["cwd"], self.wt_dir)  # in the throwaway worktree
+        self.assertFalse(self.wt_dir.exists())  # removed after the run, installs and all
+        self.assertEqual(self._head_branch(), self.default_branch)  # workspace untouched
+        self.assertTrue(self.gh.has(("merge_pr", 7, self.head_sha)))  # pinned merge
 
-        def exploding_spawn(cmd, log_path):
-            self._git("checkout", "-q", "pr-head")
+    def test_worktree_removed_even_when_the_run_raises(self):
+        # Timeout/crash semantics: the removal lives in a finally, so it
+        # runs before the error propagates.
+        def exploding_spawn(cmd, log_path, cwd=None):
+            (cwd / "node_modules").mkdir()
             raise RuntimeError("agent exploded")
 
         self.worker._spawn = exploding_spawn
         with self.assertRaises(RuntimeError):
             self.worker.process(7, "pr_review")
-        self.assertEqual(self._head_branch(), self.base_branch)
+        self.assertFalse(self.wt_dir.exists())
+        self.assertEqual(self._head_branch(), self.default_branch)
+
+    def test_stale_worktree_from_a_crash_is_replaced(self):
+        # A crashed run can leave the worktree behind; the next run for the
+        # same PR must drop it and reuse the slot instead of colliding.
+        stale = make_pr_worktree(self.ws, 7)
+        self.assertEqual(stale, self.wt_dir)
+        (stale / "leftover").mkdir()
+
+        self.worker._spawn = lambda cmd, log_path, cwd=None: (
+            'AGENT_OUTCOME: {"outcome": "escalated", "detail": "x"}', False, 0
+        )
+        self.worker.process(7, "pr_review")
+        self.assertFalse(self.wt_dir.exists())
 
 
 if __name__ == "__main__":

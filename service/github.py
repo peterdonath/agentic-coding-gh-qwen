@@ -38,7 +38,7 @@ class GitHub:
     def _request(self, method: str, url: str, *, params=None, **kwargs) -> httpx.Response:
         for _ in range(6):
             resp = self.client.request(method, url, params=params, **kwargs)
-            if resp.status_code in (403, 429):
+            if resp.status_code in (403, 429) and self._is_rate_limited(resp):
                 delay = self._retry_delay(resp)
                 log.warning("rate limited on %s %s; sleeping %.0fs", method, url, delay)
                 time.sleep(delay)
@@ -49,6 +49,21 @@ class GitHub:
                 )
             return resp
         raise RateLimitExceeded(f"giving up on {method} {url} after repeated 403/429")
+
+    @staticmethod
+    def _is_rate_limited(resp: httpx.Response) -> bool:
+        """Distinguish a rate-limit response from a hard error.
+
+        A 403 without rate-limit headers is a permission problem (e.g. a
+        fine-grained token missing Contents: write): sleeping and retrying
+        cannot fix it, the single worker would stall for minutes, and the
+        error message must not blame the rate limit. GitHub's rate-limit
+        responses always carry Retry-After (secondary limits) or
+        X-RateLimit-Remaining: 0 (primary limit).
+        """
+        if resp.status_code == 429:
+            return True
+        return "Retry-After" in resp.headers or resp.headers.get("X-RateLimit-Remaining") == "0"
 
     @staticmethod
     def _retry_delay(resp: httpx.Response) -> float:

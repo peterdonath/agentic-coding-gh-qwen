@@ -111,6 +111,12 @@ location differs:
   or into the service user's `~/.config/opencode/skills/` (opencode also
   discovers `.claude/skills/` and `.agents/skills/` for compatibility).
 
+The **pr_review** stage runs each PR in a throwaway git worktree — a fresh
+checkout, see DESIGN.md — so a project-level skill install in the main
+checkout is invisible there: install the skills **user-level**
+(`~/.qwen/skills/`, `~/.config/opencode/skills/`) or commit them into the
+target repository.
+
 ### Run
 
 ```bash
@@ -150,11 +156,13 @@ second systemd unit (`agent-dashboard.service`) alongside `agent-service`.
    Escalations land on `agent:human_review_needed`; re-label to resume.
 5. Dependency PRs: have Dependabot add `agent:pr_review` to its PRs
    (`labels:` under each `updates:` entry in `dependabot.yml`). The service
-   reviews each labeled PR — the PR's dependencies are installed from its
-   lockfile and the test suite runs against the PR head — and merges
+   reviews each labeled PR in a throwaway per-PR git worktree — the PR's
+   dependencies are installed from its lockfile and the test suite runs
+   against the PR head, without touching the shared checkout — and merges
    approved ones, pinned to the head SHA the agent reviewed (a force-push
-   during the review fails the merge instead of merging unreviewed
-   commits); anything it cannot approve lands on `agent:human_review_needed`.
+   during the review re-queues the PR to re-review the new head instead of
+   merging unreviewed commits); anything it cannot approve lands on
+   `agent:human_review_needed`.
 
    > **Security note (supply chain):** the pr_review stage installs and runs
    > code from a freshly published dependency inside an auto-approving agent
