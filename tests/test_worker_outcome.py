@@ -65,7 +65,7 @@ class TestUnknownOutcomeFallback(unittest.TestCase):
         repo = cfg.repositories[0]
         worker = Worker(cfg, gh=None, state=state, repo=repo, workspace_dir=self.root)
         # No CLI launch: feed the parser a captured/synthetic event stream.
-        worker._spawn = lambda cmd, log_path: (output, timed_out, returncode)
+        worker._spawn = lambda cmd, log_path, cwd=None: (output, timed_out, returncode)
         run_id = state.start_run(repo.repo, 1, "developer")
         st = IssueState(repo=repo.repo, issue=1)
         outcome, _metrics, _log_path, _timed_out = worker._run_agent(1, "developer", st, run_id)

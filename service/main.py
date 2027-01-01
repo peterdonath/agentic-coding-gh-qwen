@@ -10,7 +10,7 @@ import time
 
 from . import stages
 from .config import Config, RepoConfig, load
-from .github import GitHub
+from .github import GitHub, RateLimitExceeded
 from .poller import sweep
 from .state import State
 from .worker import Worker
@@ -31,11 +31,12 @@ def _handle_signal(signum, _frame) -> None:
 
 
 def reconcile(gh: GitHub, state: State, repo_cfg: RepoConfig) -> None:
-    """Recover issues left in *_in_progress by a previous crash."""
+    """Recover issues and PRs left in *_in_progress by a previous crash."""
     for stage, in_progress in stages.IN_PROGRESS.items():
         for issue in gh.list_issues_by_label(in_progress):
-            if "pull_request" in issue:
-                continue
+            # PRs are reconciled like issues: a stale PR claim would
+            # otherwise sit forever (STAGE_TO_TRIGGER resolves the PR
+            # trigger label just the same).
             number = issue["number"]
             st = state.issue_state(repo_cfg.repo, number)
             st.stale_claims += 1
@@ -79,7 +80,10 @@ def process_repo(repo_cfg: RepoConfig, gh: GitHub, state: State, cfg: Config) ->
         worker = Worker(cfg, gh, state, repo_cfg, workspace)
         try:
             worker.process(issue, stage)
-        except RuntimeError as exc:
+        except (RuntimeError, RateLimitExceeded) as exc:
+            # RateLimitExceeded is not a RuntimeError: without it, a
+            # rate-limited GitHub call anywhere in a run would take the
+            # whole service down instead of costing one item its sweep.
             log.error("%s#%s: stage %s errored: %s", repo_cfg.repo, issue, stage, exc)
 
 

@@ -38,7 +38,7 @@ class GitHub:
     def _request(self, method: str, url: str, *, params=None, **kwargs) -> httpx.Response:
         for _ in range(6):
             resp = self.client.request(method, url, params=params, **kwargs)
-            if resp.status_code in (403, 429):
+            if resp.status_code in (403, 429) and self._is_rate_limited(resp):
                 delay = self._retry_delay(resp)
                 log.warning("rate limited on %s %s; sleeping %.0fs", method, url, delay)
                 time.sleep(delay)
@@ -49,6 +49,25 @@ class GitHub:
                 )
             return resp
         raise RateLimitExceeded(f"giving up on {method} {url} after repeated 403/429")
+
+    @staticmethod
+    def _is_rate_limited(resp: httpx.Response) -> bool:
+        """Distinguish a rate-limit response from a hard error.
+
+        A 403 without rate-limit markers is a permission problem (e.g. a
+        fine-grained token missing Contents: write): sleeping and retrying
+        cannot fix it, the single worker would stall for minutes, and the
+        error message must not blame the rate limit. Markers: 429 (always
+        rate limiting), Retry-After (secondary limit), X-RateLimit-Remaining: 0
+        (primary limit) — or a body that says "rate limit" explicitly:
+        secondary limits do not always carry Retry-After, and GitHub's
+        abuse-rate-limit message names the limit itself.
+        """
+        if resp.status_code == 429:
+            return True
+        if "Retry-After" in resp.headers or resp.headers.get("X-RateLimit-Remaining") == "0":
+            return True
+        return "rate limit" in resp.text.lower()
 
     @staticmethod
     def _retry_delay(resp: httpx.Response) -> float:
@@ -160,10 +179,19 @@ class GitHub:
     # -- pull requests ---------------------------------------------------
 
     def list_open_prs(self) -> list[dict]:
-        resp = self._request(
-            "GET", self._repo_url("/pulls"), params={"state": "open", "per_page": 100}
-        )
-        return resp.json()
+        prs: list[dict] = []
+        page = 1
+        while True:
+            resp = self._request(
+                "GET",
+                self._repo_url("/pulls"),
+                params={"state": "open", "per_page": 100, "page": page},
+            )
+            batch = resp.json()
+            prs.extend(batch)
+            if len(batch) < 100:
+                return prs
+            page += 1
 
     def find_pr_for_issue(self, issue: int) -> int | None:
         """Find the PR whose body closes the issue, or whose head branch matches."""
@@ -178,9 +206,19 @@ class GitHub:
                 return pr["number"]
         return None
 
-    def merge_pr(self, pr: int) -> None:
-        self._request(
-            "PUT",
-            self._repo_url(f"/pulls/{pr}/merge"),
-            json={"merge_method": "squash", "delete_branch": True},
-        )
+    def get_pr(self, pr: int) -> dict:
+        resp = self._request("GET", self._repo_url(f"/pulls/{pr}"))
+        return resp.json()
+
+    def merge_pr(self, pr: int, sha: str | None = None) -> None:
+        """Squash-merge the PR and delete its branch.
+
+        `sha` pins the merge to an exact head: without it GitHub merges
+        whatever the PR head is *now*, and bots (Dependabot) rebase and
+        force-push between review and merge. With it, a head that moved
+        since the review started is rejected with 409 instead of merged.
+        """
+        body: dict = {"merge_method": "squash", "delete_branch": True}
+        if sha:
+            body["sha"] = sha
+        self._request("PUT", self._repo_url(f"/pulls/{pr}/merge"), json=body)

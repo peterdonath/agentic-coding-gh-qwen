@@ -4,8 +4,9 @@ Agentic coding orchestration using GitHub issues as the work queue and
 headless coding agents as the workers. The agent harness is pluggable:
 **Qwen Code** (default) or **OpenCode**.
 
-GitHub issues drive a label-based pipeline; a polling service picks up labeled
-issues and executes each stage by invoking the agent CLI with the skills in
+GitHub issues — and Dependabot PRs carrying `agent:pr_review` — drive a
+label-based pipeline; a polling service picks up the labeled items and
+executes each stage by invoking the agent CLI with the skills in
 [`skills/`](skills/). All GitHub connectivity is outbound-only — no public
 endpoints, no GitHub Actions.
 
@@ -16,12 +17,17 @@ issue created → agent:po → agent:architect → agent:developer → agent:rev
                                                                         │ approved
                                                                         ▼
                                               squash-merge + close issue → agent:deploy
+
+PR labeled agent:pr_review (e.g. Dependabot) → pr-review agent
+                                                  ├─ approved  → squash-merge
+                                                  └─ escalated → agent:human_review_needed
 ```
 
 - **PO** ([`skills/po`](skills/po)) — clarifies and documents business requirements.
 - **Architect** ([`skills/architect`](skills/architect)) — turns requirements into a software architecture and implementation plan; may break oversized stories into subtask tracking issues.
 - **Developer** ([`skills/developer`](skills/developer)) — implements the plan and opens a PR.
 - **Reviewer** ([`skills/reviewer`](skills/reviewer)) — reviews the PR; loops with the developer up to a configurable round cap.
+- **PR Reviewer** ([`skills/pr-reviewer`](skills/pr-reviewer)) — reviews dependency PRs (Dependabot) labeled `agent:pr_review`; runs the tests on the PR head and merges on approval (no deploy — deployment stays issue-driven).
 - **Deployer** ([`skills/deployer`](skills/deployer)) — deploys after merge.
 
 Unresolved stages and deadlocks escalate to `agent:human_review_needed`.
@@ -52,8 +58,10 @@ or a container. The steps below assume a Linux environment.
   - `harness: opencode`: the `opencode` CLI, with at least one provider
     authenticated (`opencode auth login` or provider API keys in the
     environment)
-- A GitHub token (classic PAT with `repo` scope, or fine-grained with issues/PR
-  access) exported as `GH_TOKEN`; it must reach every configured repository
+- A GitHub token (classic PAT with `repo` scope, or fine-grained with issues,
+  pull requests, and **contents: write** access — merging PRs needs
+  Contents: write) exported as `GH_TOKEN`; it must reach every configured
+  repository
 
 ### Install
 
@@ -103,6 +111,12 @@ location differs:
   or into the service user's `~/.config/opencode/skills/` (opencode also
   discovers `.claude/skills/` and `.agents/skills/` for compatibility).
 
+The **pr_review** stage runs each PR in a throwaway git worktree — a fresh
+checkout, see DESIGN.md — so a project-level skill install in the main
+checkout is invisible there: install the skills **user-level**
+(`~/.qwen/skills/`, `~/.config/opencode/skills/`) or commit them into the
+target repository.
+
 ### Run
 
 ```bash
@@ -140,3 +154,19 @@ second systemd unit (`agent-dashboard.service`) alongside `agent-service`.
 4. Watch progress in the issue comments: deliverables per stage plus a
    metrics comment (model, tokens, tool calls, timing) after every run.
    Escalations land on `agent:human_review_needed`; re-label to resume.
+5. Dependency PRs: have Dependabot add `agent:pr_review` to its PRs
+   (`labels:` under each `updates:` entry in `dependabot.yml`). The service
+   reviews each labeled PR in a throwaway per-PR git worktree — the PR's
+   dependencies are installed from its lockfile and the test suite runs
+   against the PR head, without touching the shared checkout — and merges
+   approved ones, pinned to the head SHA the agent reviewed (a force-push
+   during the review re-queues the PR to re-review the new head instead of
+   merging unreviewed commits); anything it cannot approve lands on
+   `agent:human_review_needed`.
+
+   > **Security note (supply chain):** the pr_review stage installs and runs
+   > code from a freshly published dependency inside an auto-approving agent
+   > process that inherits `GH_TOKEN` (which can merge). Treat that as a
+   > documented risk decision: keep the stage on repositories you trust,
+   > read the escalations, and consider running the dependency tests
+   > token-free or in a sandbox where that matters to you.

@@ -23,6 +23,8 @@ LABELS=(
   "agent:developer_in_progress|fbca04|Developer agent is implementing"
   "agent:reviewer|1d76db|Hand the PR to the reviewer agent"
   "agent:reviewer_in_progress|fbca04|Reviewer agent is reviewing the PR"
+  "agent:pr_review|1d76db|Hand the PR to the PR-review agent (e.g. Dependabot)"
+  "agent:pr_review_in_progress|fbca04|PR-review agent is reviewing the PR"
   "agent:deploy|0e8a16|Deploy the merged change"
   "agent:human_review_needed|d93f0b|Pipeline needs a human; re-label to resume"
 )

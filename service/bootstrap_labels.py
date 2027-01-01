@@ -23,6 +23,8 @@ LABEL_SPECS = {
     "agent:developer_in_progress": ("fbca04", "Developer agent is implementing"),
     "agent:reviewer": ("1d76db", "Hand the PR to the reviewer agent"),
     "agent:reviewer_in_progress": ("fbca04", "Reviewer agent is reviewing the PR"),
+    "agent:pr_review": ("1d76db", "Hand the PR to the PR-review agent (e.g. Dependabot)"),
+    "agent:pr_review_in_progress": ("fbca04", "PR-review agent is reviewing the PR"),
     "agent:deploy": ("0e8a16", "Deploy the merged change"),
     "agent:human_review_needed": ("d93f0b", "Pipeline needs a human; re-label to resume"),
 }
@@ -34,7 +36,7 @@ def bootstrap_repo(gh: GitHub) -> None:
         for label in gh.client.get(gh._repo_url("/labels"), params={"per_page": 100}).json()
     }
     referenced = (
-        set(stages.TRIGGER_TO_STAGE)
+        set(stages.ALL_TRIGGER_TO_STAGE)
         | set(stages.IN_PROGRESS.values())
         | set(stages.NEEDS_INFO.values())
         | {stages.HUMAN_REVIEW}
